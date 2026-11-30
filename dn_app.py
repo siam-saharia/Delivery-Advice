@@ -241,20 +241,21 @@ def build_dn_pdf(d, rows):
     ]
     tot_qty = tot_area = 0.0
     unit_areas = set()
-    prev_desc, span_start = None, None
+    prev_desc, span_start, run_len = None, None, 0
     for i, r in enumerate(rows, start=1):
         a = r["width"] * r["height"] / 1_000_000
         ta = a * r["qty"]
         tot_qty += r["qty"]
         tot_area += ta
         unit_areas.add(round(a, 3))
-        same = prev_desc is not None and r["description"] == prev_desc
+        same = prev_desc is not None and r["description"] == prev_desc and run_len < 8
         data.append([
             Paragraph(str(r["item_no"]), p_cellb), desc_par(r["description"]) if not same else "",
             Paragraph(r["ref"], p_ref), Paragraph(str(r["qty"]), p_cellb),
             Paragraph(str(r["width"]), p_cellb), Paragraph(str(r["height"]), p_cellb),
             Paragraph(f"{a:.2f}", p_cell), Paragraph(f"{ta:.2f}", p_cell),
         ])
+        run_len = run_len + 1 if same else 1
         if not same:
             if span_start is not None and i - 1 > span_start:
                 style.append(("SPAN", (1, span_start), (1, i - 1)))
@@ -390,8 +391,20 @@ def find_doc(number):
     return hits[0]
 
 
+def parse_ranges(text):
+    out = set()
+    for part in re.split(r"[,\s;]+", text.strip()):
+        m = re.fullmatch(r"(\d+)\s*-\s*(\d+)", part)
+        if m:
+            a, b = int(m.group(1)), int(m.group(2))
+            out.update(range(min(a, b), max(a, b) + 1))
+        elif part.isdigit():
+            out.add(int(part))
+    return out
+
+
 def reset():
-    for k in ("step", "order_no", "header", "items", "lines"):
+    for k in ("step", "order_no", "header", "items", "lines", "grid_df", "grid_order", "grid_v"):
         st.session_state.pop(k, None)
 
 
@@ -493,6 +506,7 @@ if ss.step == 1:
         ss.header, ss.items = get_doc(hit)
         ss.order_no = ss.header["order_no"]
         ss.lines = []
+        ss.pop("grid_df", None)
         go(2)
         st.rerun()
 
@@ -502,44 +516,87 @@ elif ss.step == 2:
     st.subheader(f"Order {ss.order_no}")
     st.caption(f"{h['customer']}  |  {h['project']}")
     delivered = load_log().get(str(ss.order_no), {})
-    by_no = {i["item_no"]: i for i in items}
 
     def rem(i):
         return i["order_qty"] - int(delivered.get(str(i["item_no"]), 0))
 
-    labels = {i["item_no"]: (f"Item {i['item_no']}  |  {i['ref']}  |  {i['width']} x {i['height']}  |  "
-                             f"ordered {i['order_qty']}  |  remaining {rem(i)}") for i in items}
-    st.markdown("**Which item?**")
-    item_no = st.selectbox("Item", list(labels), format_func=lambda k: labels[k],
-                           label_visibility="collapsed")
-    st.markdown("**How much quantity?**")
-    qty = st.number_input("Quantity", min_value=1, value=1, step=1, label_visibility="collapsed")
-    if qty > rem(by_no[item_no]):
-        st.warning(f"Only {rem(by_no[item_no])} remaining on this item "
-                   f"(ordered {by_no[item_no]['order_qty']}). You can still add it.")
-    if st.button("➕ Add to this delivery"):
-        for l in ss.lines:
-            if l["item_no"] == item_no:
-                l["qty"] += int(qty)
-                break
-        else:
-            ss.lines.append(dict(item_no=item_no, qty=int(qty)))
+    if "grid_df" not in ss or ss.get("grid_order") != ss.order_no:
+        ss.grid_df = pd.DataFrame([{
+            "Item": i["item_no"], "Size (W x H)": f"{i['width']} x {i['height']}", "Ref": i["ref"],
+            "Ordered": i["order_qty"], "Remaining": rem(i), "Qty this DN": 0} for i in items])
+        ss.grid_order, ss.grid_v = ss.order_no, 0
+
+    def current_grid():
+        """The grid including edits the user typed since the last refresh."""
+        df = ss.grid_df.copy()
+        state = st.session_state.get(f"grid{ss.grid_v}", {})
+        for r, ch in state.get("edited_rows", {}).items():
+            for c, v in ch.items():
+                df.loc[int(r), c] = v
+        df["Qty this DN"] = pd.to_numeric(df["Qty this DN"], errors="coerce").fillna(0).astype(int)
+        return df
+
+    def apply(df):
+        ss.grid_df = df
+        ss.grid_v += 1
         st.rerun()
 
-    if ss.lines:
-        st.markdown("**On this delivery:**")
-        for idx, l in enumerate(ss.lines):
-            it = by_no[l["item_no"]]
-            c1, c2 = st.columns([6, 1])
-            c1.write(f"Item {l['item_no']}  -  {it['ref']}  -  **{l['qty']} pcs**")
-            if c2.button("❌", key=f"rm{idx}"):
-                ss.lines.pop(idx)
-                st.rerun()
-    b1, b2 = st.columns(2)
-    if b1.button("⬅ Back"):
+    st.markdown("**Type the quantity next to each item you are sending.**")
+    q1, q2 = st.columns([3, 2])
+    rng = q1.text_input("Quick fill - item numbers", placeholder="e.g. 40-45, 49, 65",
+                        help="Sets the quantity to the remaining quantity for these items.")
+    b1, b2, b3 = st.columns(3)
+    if b1.button("⚡ Fill these items"):
+        want = parse_ranges(rng)
+        df = current_grid()
+        m = df["Item"].isin(want)
+        df.loc[m, "Qty this DN"] = df.loc[m, "Remaining"].clip(lower=0)
+        apply(df)
+    if b2.button("➕ Fill ALL remaining"):
+        df = current_grid()
+        df["Qty this DN"] = df["Remaining"].clip(lower=0)
+        apply(df)
+    if b3.button("🧹 Clear all"):
+        df = current_grid()
+        df["Qty this DN"] = 0
+        apply(df)
+
+    n = len(ss.grid_df)
+    edited = st.data_editor(
+        ss.grid_df, hide_index=True, use_container_width=True, key=f"grid{ss.grid_v}",
+        height=int(min(640, 36 * (n + 1) + 4)),
+        disabled=["Item", "Size (W x H)", "Ref", "Ordered", "Remaining"],
+        column_config={"Qty this DN": st.column_config.NumberColumn(min_value=0, step=1, required=True)},
+    )
+    edited = edited.copy()
+    edited["Qty this DN"] = pd.to_numeric(edited["Qty this DN"], errors="coerce").fillna(0).astype(int)
+    chosen = edited[edited["Qty this DN"] > 0]
+
+    by_no = {i["item_no"]: i for i in items}
+    tot_q = int(chosen["Qty this DN"].sum())
+    tot_a = sum(r["Qty this DN"] * by_no[r["Item"]]["width"] * by_no[r["Item"]]["height"] / 1e6
+                for _, r in chosen.iterrows())
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Items selected", len(chosen))
+    m2.metric("Total pieces", tot_q)
+    m3.metric("Total area (m²)", f"{tot_a:.2f}")
+    over = chosen[chosen["Qty this DN"] > chosen["Remaining"]]
+    if not over.empty:
+        st.warning("More than the remaining quantity for item(s): " + ", ".join(map(str, over["Item"])))
+    if delivered and st.button("Reset 'delivered' record of this order"):
+        log = load_log()
+        log.pop(str(ss.order_no), None)
+        with open(LOG_FILE, "w", encoding="utf-8") as f:
+            json.dump(log, f, indent=2)
+        ss.pop("grid_df", None)
+        st.rerun()
+
+    c1, c2 = st.columns(2)
+    if c1.button("⬅ Back"):
         reset()
         st.rerun()
-    if b2.button("Next ➜", type="primary", disabled=not ss.lines):
+    if c2.button("Next ➜", type="primary", disabled=chosen.empty):
+        ss.lines = [dict(item_no=int(r["Item"]), qty=int(r["Qty this DN"])) for _, r in chosen.iterrows()]
         go(3)
         st.rerun()
 
@@ -551,12 +608,12 @@ else:
     c1, c2 = st.columns(2)
     dn_no = c1.text_input("Delivery Advice #")
     delivery_date = c2.date_input("Delivery date", date.today())
+    c5, c6 = st.columns(2)
+    mode = c5.selectbox("Mode of shipment", ["OUTSOURCE", "IKK TRUCK", "EX FACTORY"])
+    destination = c6.text_input("Destination", h["destination"])
     c3, c4 = st.columns(2)
     truck = c3.text_input("Truck #")
-    driver = c4.text_input("Driver", "OUTSOURCE")
-    c5, c6 = st.columns(2)
-    mode = c5.text_input("Mode of shipment", "OUTSOURCE")
-    destination = c6.text_input("Destination", h["destination"])
+    driver = c4.text_input("Driver", "OUTSOURCE" if mode == "OUTSOURCE" else "", key=f"driver_{mode}")
     with st.expander("More (customer / project / reference / terms)"):
         customer = st.text_input("Customer", h["customer"])
         project = st.text_input("Project", h["project"])
