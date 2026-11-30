@@ -40,17 +40,32 @@ TABLE_W = sum(COLS)
 # =====================================================================
 #  1. READ THE ORDER CONFIRMATION (WORK ORDER) PDF
 # =====================================================================
-ITEM_OC_RE = re.compile(
-    r"^(\d{3})\s+ref:\s*(.+?)\s+(\d+)\s+x\s+(\d+)\s+(\d+)\s+([\d,]*\.?\d+)\s+[\d,.]+/sqm"
-)   # Order Confirmation:  001 ref: X  1321 x 3608  60  285.97  418.00/sqm
-ITEM_DN_RE = re.compile(
-    r"^(\d{3})\s+ref:\s*(.+?)\s+(\d+)\s+x\s+(\d+)\s+(\d+)\s+([\d.]+)\s*$"
-)   # Delivery Note:       002 ref: X  1215 x 2073  1  2.52
+ITEM_START_RE = re.compile(r"^(\d{1,4})\s+ref:\s*(.*)$", re.I)
+DIM_RE = re.compile(r"(\d{2,5})\s*[xX×]\s*(\d{2,5})")
+FOOTER_RE = re.compile(r"^(total\b|delivery terms|despatch|dispatch|customer approval|factory manager|page\b)", re.I)
+
+
+def parse_item_line(line):
+    """Reads one item row, whatever the column order: '002 ref: X 1215 x 2073 1 2.52'
+    or '001 ref: X 119,536.20 1321 x 3608 60 285.97 418.00/sqm'."""
+    m = ITEM_START_RE.match(line)
+    if not m:
+        return None
+    rest = m.group(2)
+    d = DIM_RE.search(rest)
+    if not d:
+        return None
+    ref = rest[:d.start()].strip()
+    ref = re.sub(r"\s+[\d,]+\.\d{2}$", "", ref).strip()          # amount printed before the size
+    after = rest[d.end():].split()
+    qty = next((int(t) for t in after if re.fullmatch(r"\d+", t)), 1)   # first whole number = qty
+    return dict(item_no=int(m.group(1)), ref=ref, width=int(d.group(1)), height=int(d.group(2)),
+                order_qty=qty)
 
 
 def parse_order_pdf(blob: bytes):
-    """Reads an Order Confirmation OR a Delivery Note.
-    Returns (header_dict, items_list). header has order_no, pi_no, dn_no, doc_type."""
+    """Reads an Order Confirmation OR a Delivery Note (any customer).
+    Returns (header_dict, items_list)."""
     with pdfplumber.open(io.BytesIO(blob)) as pdf:
         lines = []
         for p in pdf.pages:
@@ -68,60 +83,65 @@ def parse_order_pdf(blob: bytes):
     else:
         doc_type = "Unknown"
 
-    order_no = (grab(r"ORDER CONFIRMATION:\s*(\d{8})") or grab(r"Order nr\.?\s*(\d{8})")
-                or grab(r"Order No\.?:?\s*(\d{8})"))
-    dn_no = grab(r"DELIVERY NOTE\s*Nr\.?\s*(\d{8})")
-    pi_no = (grab(r"PI#\s*(\d{8})") or grab(r"Refering Document:\s*(\d{8})")
-             or grab(r"Original Order Nr\.?:?\s*(\d{8})"))
-    if not pi_no:
-        m = re.search(r"^(\d{8})$", text, re.M)       # PI number printed alone on a line
-        pi_no = m.group(1) if m and m.group(1) not in (order_no, dn_no) else ""
+    nums = re.findall(r"(?<!\d)\d{8}(?!\d)", text)
+
+    def first_with(prefix):
+        return next((n for n in nums if n.startswith(prefix)), "")
+
+    # IKK numbers are recognised by their first digits:
+    #   11 = PI number | 12 = work order | 17 = delivery note | 18 = partial number
+    order_no = (first_with("12") or grab(r"ORDER CONFIRMATION:\s*(\d{8})")
+                or grab(r"Order nr\.?\s*(\d{8})"))
+    dn_no = first_with("17") or grab(r"DELIVERY NOTE\s*Nr\.?\s*(\d{8})")
+    pi_no = first_with("11") or grab(r"PI#\s*(\d{8})") or grab(r"Refering Document:\s*(\d{8})")
+    partial_no = first_with("18")
 
     cust_full = ""
     for i, l in enumerate(lines):
-        if re.match(r"customer\s*:\s*$", l, re.I) and i + 1 < len(lines):
+        if re.match(r"customer\s*:?\s*$", l, re.I) and i + 1 < len(lines):
             cust_full = lines[i + 1]
             break
+    if not cust_full:
+        cust_full = grab(r"^Customer\s*:\s*(.+)$")
     m = re.search(r"-\s*([A-Za-z0-9 &.]+)$", cust_full)
     customer = (m.group(1) if m else cust_full).strip()
-    delivered_to = grab(r"Delivered To:\s*(.+)")
+    delivered_to = grab(r"Delivered To:[ \t]*(.*)$") or grab(r"Destination:[ \t]*(.*)$")
     destination = re.split(r"\s*[–—-]\s*", delivered_to)[0]
     destination = re.sub(r"\s*Delivery\s*$", "", destination, flags=re.I).strip().upper()
 
     header = dict(
-        doc_type=doc_type, order_no=order_no, pi_no=pi_no, dn_no=dn_no,
+        doc_type=doc_type, order_no=order_no, pi_no=pi_no, dn_no=dn_no, partial_no=partial_no,
         customer=customer,
         project=grab(r"^Project:[ \t]*(.*)$"),
-        reference=re.sub(r"\s*\(FACTORY DELIVERY\)\s*$", "", grab(r"^Reference:\s*(.+)$")).strip(),
+        reference=re.sub(r"\s*\(FACTORY DELIVERY\)\s*$", "", grab(r"^Reference:[ \t]*(.*)$")).strip(),
         destination=destination,
     )
 
-    items, desc_lines, started, last_was_item = [], [], False, False
-    for l in lines:
-        if not started:
-            if "P.O" in l:
-                started = True
+    # items start after the table heading "Width Height" (fallback: "Order nr." / "P.O.:")
+    start = next((i for i, l in enumerate(lines) if re.match(r"width\s+height\s*$", l, re.I)), None)
+    items, desc_lines, last_desc, last_was_item = [], [], "", False
+    for i, l in enumerate(lines):
+        if start is not None and i <= start:
             continue
-        if l.startswith(("Total Kg", "Total Pcs", "TOTAL", "Delivery Terms")):
-            break
-        m = ITEM_OC_RE.match(l)
-        if m:
-            w, h, q = int(m.group(3)), int(m.group(4)), int(m.group(5))
-        else:
-            m = ITEM_DN_RE.match(l)
-            if m:
-                w, h, q = int(m.group(3)), int(m.group(4)), int(m.group(5))
-        if m:
-            items.append(dict(
-                item_no=int(m.group(1)), ref=m.group(2).strip(),
-                width=w, height=h, order_qty=q,
-                description="\n".join(desc_lines),
-            ))
+        if start is None and not items and not re.match(r"(order nr|p\.o\.?:)", l, re.I) \
+                and not desc_lines:
+            continue
+        if re.match(r"width\s+height\s*$", l, re.I):          # table heading repeated on page 2
+            desc_lines, last_was_item = [], False
+            continue
+        it = parse_item_line(l)
+        if it:
+            it["description"] = "\n".join(desc_lines) or last_desc
+            if desc_lines:
+                last_desc = it["description"]
+            items.append(it)
             last_was_item = True
             continue
-        if l.upper().startswith("NOTES") or re.fullmatch(r"\d{8}", l):
+        if (l.upper().startswith("NOTES") or re.fullmatch(r"\d{8}", l) or FOOTER_RE.match(l)
+                or re.match(r"(original\s*(order|:)|order nr|p\.o\.?:|item\s+description)", l, re.I)
+                or re.fullmatch(r"[\d.]+", l)):
             continue
-        if last_was_item:          # a new description block starts after an item row
+        if last_was_item:                  # a new description block starts after an item row
             desc_lines, last_was_item = [], False
         if l.upper().startswith(("DOWSIL", "SEALANT")):
             continue
@@ -189,7 +209,8 @@ def draw_header(c, doc, d):
     c.setFont("Helvetica-Bold", 10.5)
     c.drawString(378, PH - 199, f"IKK order No.:{d['order_no']}")
     c.setFont("Helvetica-Bold", 9)
-    c.drawString(x0, PH - 218, f"Project: {d['project']}")
+    if d["project"].strip():
+        c.drawString(x0, PH - 218, f"Project: {d['project']}")
     c.setFont("Helvetica-Bold", 6.8)
     c.drawRightString(x1, PH - 217, f"Reference: {d['reference']}")
 
@@ -312,29 +333,52 @@ def save_log(order_no, lines):
         json.dump(log, f, indent=2)
 
 
-@st.cache_data(show_spinner=False)
-def _read_doc(path, mtime):
-    with open(path, "rb") as f:
-        h, its = parse_order_pdf(f.read())
-    return h, len(its)
+def save_doc(header, items, pdf_bytes=None):
+    prefix = "OC" if header["doc_type"] == "Order Confirmation" else "DN"
+    name = f"{prefix}_{header.get('dn_no') or header['order_no']}"
+    with open(os.path.join(ORDERS_DIR, name + ".json"), "w", encoding="utf-8") as f:
+        json.dump(dict(header=header, items=items), f, ensure_ascii=False, indent=1)
+    if pdf_bytes:
+        with open(os.path.join(ORDERS_DIR, name + ".pdf"), "wb") as f:
+            f.write(pdf_bytes)
+    return name
 
 
 def load_index():
-    rows = []
-    for f in sorted(os.listdir(ORDERS_DIR)):
-        if f.lower().endswith(".pdf"):
-            path = os.path.join(ORDERS_DIR, f)
-            try:
-                h, n = _read_doc(path, os.path.getmtime(path))
-                rows.append(dict(h, path=path, n_items=n))
-            except Exception:
-                pass
+    """Every saved document: .json files, plus older .pdf files that have no .json yet."""
+    rows, seen = [], set()
+    files = sorted(os.listdir(ORDERS_DIR))
+    for f in files:
+        base, ext = os.path.splitext(f)
+        path = os.path.join(ORDERS_DIR, f)
+        try:
+            if ext.lower() == ".json":
+                with open(path, encoding="utf-8") as fh:
+                    d = json.load(fh)
+                rows.append(dict(d["header"], path=path, n_items=len(d["items"])))
+                seen.add(base)
+            elif ext.lower() == ".pdf" and base + ".json" not in files:
+                with open(path, "rb") as fh:
+                    h, its = parse_order_pdf(fh.read())
+                if h["order_no"] and its:
+                    rows.append(dict(h, path=path, n_items=len(its)))
+        except Exception:
+            pass
     return rows
+
+
+def get_doc(row):
+    if row["path"].lower().endswith(".json"):
+        with open(row["path"], encoding="utf-8") as fh:
+            d = json.load(fh)
+        return d["header"], d["items"]
+    with open(row["path"], "rb") as fh:
+        return parse_order_pdf(fh.read())
 
 
 def find_doc(number):
     """Find a saved document by Order no, PI no or Delivery Note no."""
-    hits = [r for r in load_index() if number in (r["order_no"], r["pi_no"], r["dn_no"])]
+    hits = [r for r in load_index() if number in (r["order_no"], r["pi_no"], r["dn_no"], r.get("partial_no", ""))]
     if not hits:
         return None
     for r in hits:                       # exact Delivery Note number first
@@ -361,36 +405,59 @@ page = st.sidebar.radio("Menu", ["Make Delivery Advice", "Upload Orders"])
 
 if page == "Upload Orders":
     st.subheader("Upload Orders")
-    st.write("Upload **Order Confirmation** or **Delivery Note** PDFs (many at once is fine). "
-             "The app reads the Order no., PI no. and Delivery Note no. by itself. "
-             "Later you can type any one of them to find the order.")
+    st.write("Upload **Order Confirmation** or **Delivery Note** PDFs of any customer (many at once is fine). "
+             "The app reads every detail by itself and shows it to you. Check it, fix anything that is "
+             "wrong, then press **Save**.")
     ups = st.file_uploader("PDFs", type=["pdf"], accept_multiple_files=True)
-    if ups and st.button("Save", type="primary"):
-        for up in ups:
-            try:
-                hdr, its = parse_order_pdf(up.getvalue())
-                if not hdr["order_no"]:
-                    st.error(f"{up.name}: could not find an order number, not saved.")
-                    continue
-                if not its:
-                    st.error(f"{up.name}: order {hdr['order_no']} found but no item lines, not saved.")
-                    continue
-                prefix = "OC" if hdr["doc_type"] == "Order Confirmation" else "DN"
-                name = f"{prefix}_{hdr['dn_no'] or hdr['order_no']}.pdf"
-                with open(os.path.join(ORDERS_DIR, name), "wb") as f:
-                    f.write(up.getvalue())
-                st.success(f"{up.name}: saved. {hdr['doc_type']} | Order {hdr['order_no']} | "
-                           f"PI {hdr['pi_no'] or '-'} | Delivery Note {hdr['dn_no'] or '-'} | {len(its)} items")
-            except Exception as e:
-                st.error(f"{up.name}: could not read ({e}).")
+    for up in ups or []:
+        key = f"{up.name}_{up.size}"
+        try:
+            hdr, its = parse_order_pdf(up.getvalue())
+        except Exception as e:
+            st.error(f"{up.name}: could not read ({e}).")
+            continue
+        label = (f"{up.name}  -  {hdr['doc_type']}  |  Order {hdr['order_no'] or '?'}  |  "
+                 f"{len(its)} items read")
+        with st.expander(label, expanded=len(ups) == 1):
+            if not hdr["order_no"] and not its:
+                st.error("No text found in this PDF (maybe a scanned picture).")
+                continue
+            c1, c2, c3, c4 = st.columns(4)
+            hdr["order_no"] = c1.text_input("Work order", hdr["order_no"], key=key + "o")
+            hdr["pi_no"] = c2.text_input("PI no.", hdr["pi_no"], key=key + "p")
+            hdr["dn_no"] = c3.text_input("Delivery note no.", hdr["dn_no"], key=key + "d")
+            hdr["partial_no"] = c4.text_input("Partial no.", hdr["partial_no"], key=key + "pa")
+            c5, c6, c7 = st.columns(3)
+            hdr["customer"] = c5.text_input("Customer", hdr["customer"], key=key + "c")
+            hdr["project"] = c6.text_input("Project", hdr["project"], key=key + "pr")
+            hdr["destination"] = c7.text_input("Destination", hdr["destination"], key=key + "de")
+            hdr["reference"] = st.text_input("Reference", hdr["reference"], key=key + "r")
+            st.caption("Items (you can edit any cell, add or delete rows):")
+            df_it = pd.DataFrame(its, columns=["item_no", "ref", "width", "height",
+                                                "order_qty", "description"])
+            ed = st.data_editor(df_it, num_rows="dynamic", hide_index=True,
+                                use_container_width=True, key=key + "t")
+            if st.button("💾 Save", key=key + "s", type="primary"):
+                ed = ed.dropna(subset=["item_no", "width", "height"])
+                final = [dict(item_no=int(r.item_no), ref=str(r.ref or ""), width=int(r.width),
+                              height=int(r.height), order_qty=int(r.order_qty or 1),
+                              description=str(r.description or "")) for r in ed.itertuples()]
+                if not re.fullmatch(r"\d{8}", hdr["order_no"].strip()):
+                    st.error("Work order must be 8 digits.")
+                elif not final:
+                    st.error("No items to save.")
+                else:
+                    hdr["order_no"] = hdr["order_no"].strip()
+                    save_doc(hdr, final, up.getvalue())
+                    st.success("Saved.")
     st.divider()
     st.markdown("**Saved in the system**")
     idx = load_index()
     if idx:
         st.dataframe(pd.DataFrame([{
             "Type": r["doc_type"], "Order": r["order_no"], "PI": r["pi_no"],
-            "Delivery Note": r["dn_no"], "Customer": r["customer"], "Items": r["n_items"]}
-            for r in idx]), hide_index=True, use_container_width=True)
+            "Delivery Note": r["dn_no"], "Partial": r.get("partial_no", ""), "Customer": r["customer"],
+            "Items": r["n_items"]} for r in idx]), hide_index=True, use_container_width=True)
     else:
         st.info("Nothing saved yet.")
     st.stop()
@@ -405,7 +472,7 @@ st.progress({1: 0.1, 2: 0.45, 3: 0.8}[ss.step],
 # ---------------------------------------------------------------- STEP 1
 if ss.step == 1:
     st.subheader("Which order?")
-    order_in = st.text_input("Order no. / PI no. / Delivery Note no.", placeholder="e.g. 12052675",
+    order_in = st.text_input("Order no. / PI no. / Delivery Note no. / Partial no.", placeholder="Order / PI / Delivery Note / Partial no.",
                              max_chars=8)
     path = None
     if re.fullmatch(r"\d{8}", order_in.strip()):
@@ -414,6 +481,7 @@ if ss.step == 1:
             path = hit["path"]
             st.success(f"Found: {hit['doc_type']}  |  Order {hit['order_no']}  |  "
                        f"PI {hit['pi_no'] or '-'}  |  Delivery Note {hit['dn_no'] or '-'}  |  "
+                       f"Partial {hit.get('partial_no') or '-'}  |  "
                        f"{hit['customer']}")
         else:
             st.error(f"{order_in.strip()} not found. "
@@ -422,8 +490,7 @@ if ss.step == 1:
         st.error("The number must be 8 digits.")
 
     if st.button("Next ➜", type="primary", disabled=path is None):
-        with open(path, "rb") as f:
-            ss.header, ss.items = parse_order_pdf(f.read())
+        ss.header, ss.items = get_doc(hit)
         ss.order_no = ss.header["order_no"]
         ss.lines = []
         go(2)
