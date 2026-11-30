@@ -16,8 +16,16 @@ from reportlab.platypus import (BaseDocTemplate, Frame, PageTemplate, Paragraph,
                                 Spacer, Table, TableStyle)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-HEADER_IMG = os.path.join(HERE, "assets", "header.jpg")
-FOOTER_IMG = os.path.join(HERE, "assets", "footer.jpg")
+def _find_img(name):
+    """Look in the 'assets' folder first, then next to this file."""
+    for path in (os.path.join(HERE, "assets", name), os.path.join(HERE, name)):
+        if os.path.exists(path):
+            return path
+    return os.path.join(HERE, "assets", name)
+
+
+HEADER_IMG = _find_img("header.jpg")
+FOOTER_IMG = _find_img("footer.jpg")
 ORDERS_DIR = os.path.join(HERE, "orders")      # saved order PDFs
 LOG_FILE = os.path.join(HERE, "delivery_log.json")  # what was already delivered
 FOOT_H = 78.3   # footer image height (pt)
@@ -308,6 +316,43 @@ def go(step):
 
 st.set_page_config(page_title="Delivery Advice", layout="centered")
 st.title("🚚 Delivery Advice")
+page = st.sidebar.radio("Menu", ["Make Delivery Advice", "Upload Orders"])
+
+if page == "Upload Orders":
+    st.subheader("Upload Orders")
+    st.write("Add the Order Confirmation PDFs here. You can select many at once. "
+             "Once an order is saved, you only type its number to make a Delivery Advice.")
+    ups = st.file_uploader("Order Confirmation PDFs", type=["pdf"], accept_multiple_files=True)
+    if ups and st.button("Save orders", type="primary"):
+        for up in ups:
+            try:
+                hdr, its = parse_order_pdf(up.getvalue())
+                if not hdr["order_no"] or not its:
+                    st.error(f"{up.name}: no order number or items found, not saved.")
+                    continue
+                with open(os.path.join(ORDERS_DIR, f"{hdr['order_no']}.pdf"), "wb") as f:
+                    f.write(up.getvalue())
+                st.success(f"{up.name}: saved as order {hdr['order_no']} ({len(its)} items).")
+            except Exception as e:
+                st.error(f"{up.name}: could not read ({e}).")
+    st.divider()
+    st.markdown("**Orders in the system**")
+    saved = []
+    for f in sorted(os.listdir(ORDERS_DIR)):
+        if f.lower().endswith(".pdf"):
+            try:
+                with open(os.path.join(ORDERS_DIR, f), "rb") as fh:
+                    hdr, its = parse_order_pdf(fh.read())
+                saved.append({"Order": hdr["order_no"], "Customer": hdr["customer"],
+                              "Project": hdr["project"], "Items": len(its)})
+            except Exception:
+                pass
+    if saved:
+        st.dataframe(pd.DataFrame(saved), hide_index=True, use_container_width=True)
+    else:
+        st.info("No orders saved yet.")
+    st.stop()
+
 ss = st.session_state
 ss.setdefault("step", 1)
 ss.setdefault("lines", [])
@@ -325,24 +370,8 @@ if ss.step == 1:
         if path:
             st.success(f"Order {order_in.strip()} found.")
         else:
-            st.warning("This order is not saved yet. Upload its Order Confirmation PDF once "
-                       "(it will be remembered next time).")
-            up = st.file_uploader("Order Confirmation PDF", type=["pdf"])
-            if up:
-                try:
-                    hdr, its = parse_order_pdf(up.getvalue())
-                except Exception as e:
-                    st.error(f"Could not read this PDF: {e}")
-                    hdr, its = None, []
-                if hdr and hdr["order_no"] != order_in.strip():
-                    st.error(f"This PDF is order {hdr['order_no']}, not {order_in.strip()}.")
-                elif hdr and not its:
-                    st.error("No item lines found in this PDF.")
-                elif hdr:
-                    path = os.path.join(ORDERS_DIR, f"{hdr['order_no']}.pdf")
-                    with open(path, "wb") as f:
-                        f.write(up.getvalue())
-                    st.success("Order saved.")
+            st.error(f"Order {order_in.strip()} not found. "
+                     "Add it first in the menu on the left: **Upload Orders**.")
     elif order_in.strip():
         st.error("Order number must be 8 digits.")
 
