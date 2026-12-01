@@ -811,14 +811,33 @@ def page_advices():
     if not recs:
         st.info("No delivery advice saved yet. Make one in **1. Make Delivery Advice**.")
         return
+    docs = {r["doc_id"]: r for r in load_index()}
+
+    def hay(rec):
+        d = docs.get(rec.get("doc_id"), {})
+        return " ".join(str(x) for x in (rec["da_no"], rec["order_no"], d.get("pi_no", ""),
+                                         d.get("dn_no", ""), d.get("partial_no", ""), rec["customer"],
+                                         rec["project"], rec["truck"])).lower()
+
+    q = st.text_input("🔍 Find", placeholder="Delivery Advice no. / Order no. / PI no. / "
+                      "Delivery Note no. / customer").strip().lower()
+    matches = [r for r in recs if all(w in hay(r) for w in q.split())] if q else recs
+    if not matches:
+        st.warning("Nothing found. Check the number and try again.")
+        return
+    shown = matches if q else matches[:5]
     st.dataframe(pd.DataFrame([{
         "Delivery Advice #": r["da_no"], "Date": r["date"], "Order": r["order_no"],
-        "Customer": r["customer"], "Mode": r["mode"], "Truck": r["truck"], "Driver": r["driver"],
-        "Items": len(r["lines"]), "Pieces": sum(int(l["qty"]) for l in r["lines"])} for r in recs]),
-        hide_index=True, use_container_width=True)
+        "PI": docs.get(r.get("doc_id"), {}).get("pi_no", ""),
+        "Delivery Note": docs.get(r.get("doc_id"), {}).get("dn_no", ""),
+        "Customer": r["customer"], "Truck": r["truck"],
+        "Pieces": sum(int(l["qty"]) for l in r["lines"])} for r in shown]),
+        hide_index=True, use_container_width=True, height=int(min(36 * (len(shown) + 1) + 4, 220)))
+    if not q and len(matches) > 5:
+        st.caption(f"Showing the latest 5 of {len(matches)}. Type in **Find** to search the others.")
 
     st.markdown("**Open one to edit, download or delete**")
-    nos = [r["da_no"] for r in recs]
+    nos = [r["da_no"] for r in matches]
     da = st.selectbox("Delivery Advice #", nos, label_visibility="collapsed")
     rec = next(r for r in recs if r["da_no"] == da)
     doc = doc_by_id(rec["doc_id"]) if rec.get("doc_id") else None
