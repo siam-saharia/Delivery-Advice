@@ -2,6 +2,7 @@ import io
 import json
 import os
 import re
+import zipfile
 from datetime import date, datetime
 
 import pandas as pd
@@ -312,28 +313,16 @@ def build_dn_pdf(d, rows):
 
 
 # =====================================================================
-#  3. STEP-BY-STEP SCREEN
+#  3. DATABASE  (orders + saved delivery advices)  AND SCREENS
 # =====================================================================
+ADVICES_DIR = os.path.join(HERE, "advices")
 os.makedirs(ORDERS_DIR, exist_ok=True)
+os.makedirs(ADVICES_DIR, exist_ok=True)
+MODES = ["OUTSOURCE", "IKK TRUCK", "EX FACTORY"]
+ss = st.session_state
 
 
-def load_log():
-    try:
-        with open(LOG_FILE, encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {}
-
-
-def save_log(order_no, lines):
-    log = load_log()
-    o = log.setdefault(str(order_no), {})
-    for l in lines:
-        o[str(l["item_no"])] = o.get(str(l["item_no"]), 0) + int(l["qty"])
-    with open(LOG_FILE, "w", encoding="utf-8") as f:
-        json.dump(log, f, indent=2)
-
-
+# ---------------------------------------------------------------- orders
 def save_doc(header, items, pdf_bytes=None):
     prefix = "OC" if header["doc_type"] == "Order Confirmation" else "DN"
     name = f"{prefix}_{header.get('dn_no') or header['order_no']}"
@@ -347,7 +336,7 @@ def save_doc(header, items, pdf_bytes=None):
 
 def load_index():
     """Every saved document: .json files, plus older .pdf files that have no .json yet."""
-    rows, seen = [], set()
+    rows = []
     files = sorted(os.listdir(ORDERS_DIR))
     for f in files:
         base, ext = os.path.splitext(f)
@@ -356,13 +345,12 @@ def load_index():
             if ext.lower() == ".json":
                 with open(path, encoding="utf-8") as fh:
                     d = json.load(fh)
-                rows.append(dict(d["header"], path=path, n_items=len(d["items"])))
-                seen.add(base)
+                rows.append(dict(d["header"], path=path, n_items=len(d["items"]), doc_id=base))
             elif ext.lower() == ".pdf" and base + ".json" not in files:
                 with open(path, "rb") as fh:
                     h, its = parse_order_pdf(fh.read())
                 if h["order_no"] and its:
-                    rows.append(dict(h, path=path, n_items=len(its)))
+                    rows.append(dict(h, path=path, n_items=len(its), doc_id=base))
         except Exception:
             pass
     return rows
@@ -377,20 +365,90 @@ def get_doc(row):
         return parse_order_pdf(fh.read())
 
 
-def find_doc(number):
-    """Find a saved document by Order no, PI no or Delivery Note no."""
-    hits = [r for r in load_index() if number in (r["order_no"], r["pi_no"], r["dn_no"], r.get("partial_no", ""))]
-    if not hits:
-        return None
-    for r in hits:                       # exact Delivery Note number first
-        if r["dn_no"] == number:
-            return r
-    for r in hits:                       # then the full Order Confirmation
-        if r["doc_type"] == "Order Confirmation":
-            return r
-    return hits[0]
+def doc_by_id(doc_id):
+    return next((r for r in load_index() if r["doc_id"] == doc_id), None)
 
 
+def find_docs(number):
+    """All saved documents matching an Order / PI / Delivery Note / Partial number."""
+    hits = [r for r in load_index()
+            if number in (r["order_no"], r["pi_no"], r["dn_no"], r.get("partial_no", ""))]
+    hits.sort(key=lambda r: (r["dn_no"] != number, r["doc_type"] != "Order Confirmation"))
+    return hits
+
+
+def delete_doc(doc_id):
+    for ext in (".json", ".pdf"):
+        path = os.path.join(ORDERS_DIR, doc_id + ext)
+        if os.path.exists(path):
+            os.remove(path)
+
+
+# ---------------------------------------------------------------- delivery advices
+def adv_path(no):
+    return os.path.join(ADVICES_DIR, f"DA_{no}.json")
+
+
+def load_advices():
+    out = []
+    for f in os.listdir(ADVICES_DIR):
+        if f.startswith("DA_") and f.endswith(".json"):
+            try:
+                with open(os.path.join(ADVICES_DIR, f), encoding="utf-8") as fh:
+                    out.append(json.load(fh))
+            except Exception:
+                pass
+    return sorted(out, key=lambda r: r.get("created", ""), reverse=True)
+
+
+def save_advice(rec, old_no=None):
+    with open(adv_path(rec["da_no"]), "w", encoding="utf-8") as f:
+        json.dump(rec, f, ensure_ascii=False, indent=1)
+    if old_no and old_no != rec["da_no"] and os.path.exists(adv_path(old_no)):
+        os.remove(adv_path(old_no))
+
+
+def delete_advice(no):
+    if os.path.exists(adv_path(no)):
+        os.remove(adv_path(no))
+
+
+def delivered_map(exclude=None):
+    """{(doc_id, item_no): {'qty': delivered, 'das': {da_no: qty}}} from all saved advices."""
+    m = {}
+    for rec in load_advices():
+        if rec["da_no"] == exclude:
+            continue
+        for l in rec["lines"]:
+            e = m.setdefault((rec["doc_id"], l["item_no"]), dict(qty=0, das={}))
+            e["qty"] += int(l["qty"])
+            e["das"][rec["da_no"]] = e["das"].get(rec["da_no"], 0) + int(l["qty"])
+    return m
+
+
+def remaining_for(doc_id, items, exclude=None):
+    dm = delivered_map(exclude) if doc_id else {}
+    return {i["item_no"]: i["order_qty"] - dm.get((doc_id, i["item_no"]), {}).get("qty", 0)
+            for i in items}
+
+
+def snapshot(items, pairs):
+    """Lines stored with the advice: item data is copied so the PDF can always be rebuilt."""
+    by = {i["item_no"]: i for i in items}
+    return [dict(item_no=n, qty=int(q), ref=by[n]["ref"], width=by[n]["width"],
+                 height=by[n]["height"], description=by[n]["description"]) for n, q in pairs]
+
+
+def advice_pdf(d, lines):
+    rows = [dict(item_no=l["item_no"], ref=l["ref"], description=l["description"], qty=l["qty"],
+                 width=l["width"], height=l["height"]) for l in lines]
+    dd = dict(dn_no=d["da_no"], order_no=d["order_no"], customer=d["customer"], project=d["project"],
+              reference=d["reference"], destination=d["destination"], mode=d["mode"], terms=d["terms"],
+              delivery_date=d["date"].strftime("%d-%b-%y"), truck=d["truck"], driver=d["driver"])
+    return build_dn_pdf(dd, rows)
+
+
+# ---------------------------------------------------------------- small helpers
 def parse_ranges(text):
     out = set()
     for part in re.split(r"[,\s;]+", text.strip()):
@@ -403,25 +461,244 @@ def parse_ranges(text):
     return out
 
 
-def reset():
-    for k in ("step", "order_no", "header", "items", "lines", "grid_df", "grid_order", "grid_v"):
-        st.session_state.pop(k, None)
+def flow_reset():
+    for k in [k for k in ss if str(k).startswith(("flow_", "edit_"))]:
+        del ss[k]
 
 
-def go(step):
-    st.session_state.step = step
+def qty_grid(key, items, rem, preset=None):
+    """Grid of all items: type the quantity next to each. Returns the chosen rows."""
+    gk, vk = f"{key}_df", f"{key}_v"
+    if gk not in ss:
+        ss[gk] = pd.DataFrame([{
+            "Item": i["item_no"], "Size (W x H)": f"{i['width']} x {i['height']}", "Ref": i["ref"],
+            "Ordered": i["order_qty"], "Available": rem[i["item_no"]],
+            "Qty this DN": (preset or {}).get(i["item_no"], 0)} for i in items])
+        ss[vk] = 0
+
+    def current():
+        df = ss[gk].copy()
+        for r, ch in st.session_state.get(f"{key}_grid{ss[vk]}", {}).get("edited_rows", {}).items():
+            for c, v in ch.items():
+                df.loc[int(r), c] = v
+        df["Qty this DN"] = pd.to_numeric(df["Qty this DN"], errors="coerce").fillna(0).astype(int)
+        return df
+
+    def apply(df):
+        ss[gk] = df
+        ss[vk] += 1
+        st.rerun()
+
+    q1, _ = st.columns([3, 2])
+    rng = q1.text_input("Quick fill - item numbers", placeholder="e.g. 40-45, 49, 65",
+                        help="Puts the available quantity for these items.", key=f"{key}_rng")
+    b1, b2, b3 = st.columns(3)
+    if b1.button("⚡ Fill these items", key=f"{key}_b1"):
+        df = current()
+        m = df["Item"].isin(parse_ranges(rng))
+        df.loc[m, "Qty this DN"] = df.loc[m, "Available"].clip(lower=0)
+        apply(df)
+    if b2.button("➕ Fill ALL available", key=f"{key}_b2"):
+        df = current()
+        df["Qty this DN"] = df["Available"].clip(lower=0)
+        apply(df)
+    if b3.button("🧹 Clear all", key=f"{key}_b3"):
+        df = current()
+        df["Qty this DN"] = 0
+        apply(df)
+
+    n = len(ss[gk])
+    edited = st.data_editor(
+        ss[gk], hide_index=True, use_container_width=True, key=f"{key}_grid{ss[vk]}",
+        height=int(min(640, 36 * (n + 1) + 4)),
+        disabled=["Item", "Size (W x H)", "Ref", "Ordered", "Available"],
+        column_config={"Qty this DN": st.column_config.NumberColumn(min_value=0, step=1, required=True)},
+    ).copy()
+    edited["Qty this DN"] = pd.to_numeric(edited["Qty this DN"], errors="coerce").fillna(0).astype(int)
+    chosen = edited[edited["Qty this DN"] > 0]
+    by = {i["item_no"]: i for i in items}
+    tot_a = sum(r["Qty this DN"] * by[r["Item"]]["width"] * by[r["Item"]]["height"] / 1e6
+                for _, r in chosen.iterrows())
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Items selected", len(chosen))
+    m2.metric("Total pieces", int(chosen["Qty this DN"].sum()))
+    m3.metric("Total area (m²)", f"{tot_a:.2f}")
+    over = chosen[chosen["Qty this DN"] > chosen["Available"]]
+    if not over.empty:
+        st.warning("More than the available quantity for item(s): " + ", ".join(map(str, over["Item"])))
+    return chosen
 
 
-st.set_page_config(page_title="Delivery Advice", layout="centered")
+def details_form(key, h, rec=None):
+    r = rec or {}
+    c1, c2 = st.columns(2)
+    da_no = c1.text_input("Delivery Advice #", r.get("da_no", ""), key=f"{key}_da")
+    dt = c2.date_input("Delivery date",
+                       datetime.strptime(r["date"], "%Y-%m-%d").date() if r.get("date") else date.today(),
+                       key=f"{key}_dt")
+    c5, c6 = st.columns(2)
+    mode = c5.selectbox("Mode of shipment", MODES,
+                        index=MODES.index(r["mode"]) if r.get("mode") in MODES else 0, key=f"{key}_mode")
+    destination = c6.text_input("Destination", r.get("destination", h["destination"]), key=f"{key}_dest")
+    c3, c4 = st.columns(2)
+    truck = c3.text_input("Truck #", r.get("truck", ""), key=f"{key}_truck")
+    driver = c4.text_input("Driver", r.get("driver", "OUTSOURCE" if mode == "OUTSOURCE" else ""),
+                           key=f"{key}_driver_{mode}")
+    with st.expander("More (customer / project / reference / terms)"):
+        customer = st.text_input("Customer", r.get("customer", h["customer"]), key=f"{key}_cu")
+        project = st.text_input("Project", r.get("project", h["project"]), key=f"{key}_pr")
+        reference = st.text_input("Reference", r.get("reference", h["reference"]), key=f"{key}_re")
+        terms = st.text_input("Delivery / Shipment terms", r.get("terms", ""), key=f"{key}_te")
+    return dict(da_no=da_no.strip(), date=dt, mode=mode, destination=destination, truck=truck,
+                driver=driver, customer=customer, project=project, reference=reference, terms=terms,
+                order_no=h["order_no"])
+
+
+def to_record(d, doc_id, lines, created=None):
+    return dict(da_no=d["da_no"], date=d["date"].strftime("%Y-%m-%d"), mode=d["mode"],
+                destination=d["destination"], truck=d["truck"], driver=d["driver"],
+                customer=d["customer"], project=d["project"], reference=d["reference"],
+                terms=d["terms"], order_no=d["order_no"], doc_id=doc_id, lines=lines,
+                created=created or datetime.now().isoformat(timespec="seconds"))
+
+
+# =====================================================================
+#  SCREENS
+# =====================================================================
+st.set_page_config(page_title="Delivery Advice", layout="wide")
 st.title("🚚 Delivery Advice")
-page = st.sidebar.radio("Menu", ["Make Delivery Advice", "Upload Orders"])
 
-if page == "Upload Orders":
-    st.subheader("Upload Orders")
-    st.write("Upload **Order Confirmation** or **Delivery Note** PDFs of any customer (many at once is fine). "
-             "The app reads every detail by itself and shows it to you. Check it, fix anything that is "
-             "wrong, then press **Save**.")
-    ups = st.file_uploader("PDFs", type=["pdf"], accept_multiple_files=True)
+PAGES = ["1. Make Delivery Advice (from database)", "2. Quick Delivery Advice (upload PDF)",
+         "3. Orders Database", "4. Saved Delivery Advices", "5. Backup"]
+page = st.sidebar.radio("Menu", PAGES)
+if ss.get("page_prev") != page:
+    flow_reset()
+    ss.page_prev = page
+if ss.get("flash"):
+    st.success(ss.pop("flash"))
+
+
+# ---------------------------------------------------------------- 1 & 2: make a delivery advice
+def page_make(db):
+    ss.setdefault("flow_step", 1)
+    step = ss.flow_step
+    st.progress({1: 0.1, 2: 0.45, 3: 0.8}[step],
+                text={1: "Step 1 of 3 - Order", 2: "Step 2 of 3 - Items & quantity",
+                      3: "Step 3 of 3 - Details & PDF"}[step])
+
+    # ---- step 1
+    if step == 1:
+        if db:
+            st.subheader("Which order?")
+            num = st.text_input("Order no. / PI no. / Delivery Note no. / Partial no.", max_chars=8)
+            hit = None
+            if re.fullmatch(r"\d{8}", num.strip()):
+                hits = find_docs(num.strip())
+                if not hits:
+                    st.error(f"{num.strip()} not found. Add it first in **3. Orders Database**.")
+                else:
+                    if len(hits) > 1:
+                        pick = st.selectbox("Several documents match - choose one", range(len(hits)),
+                                            format_func=lambda k: f"{hits[k]['doc_type']} | Order "
+                                            f"{hits[k]['order_no']} | DN {hits[k]['dn_no'] or '-'} | "
+                                            f"{hits[k]['customer']}")
+                        hit = hits[pick]
+                    else:
+                        hit = hits[0]
+                    st.success(f"Found: {hit['doc_type']}  |  Order {hit['order_no']}  |  PI "
+                               f"{hit['pi_no'] or '-'}  |  Delivery Note {hit['dn_no'] or '-'}  |  "
+                               f"Partial {hit.get('partial_no') or '-'}  |  {hit['customer']}")
+            elif num.strip():
+                st.error("The number must be 8 digits.")
+            if st.button("Next ➜", type="primary", disabled=hit is None):
+                ss.flow_h, ss.flow_items = get_doc(hit)
+                ss.flow_doc = hit["doc_id"]
+                ss.flow_step = 2
+                st.rerun()
+        else:
+            st.subheader("Upload the PDF")
+            st.caption("One-time use. Nothing is saved and no quantities are tracked.")
+            up = st.file_uploader("Order Confirmation or Delivery Note PDF", type=["pdf"])
+            hdr = its = None
+            if up:
+                try:
+                    hdr, its = parse_order_pdf(up.getvalue())
+                except Exception as e:
+                    st.error(f"Could not read this PDF: {e}")
+                if hdr is not None and not its:
+                    st.error("No item lines found in this PDF.")
+                elif hdr is not None:
+                    st.success(f"{hdr['doc_type']}  |  Order {hdr['order_no']}  |  {hdr['customer']}  |  "
+                               f"{len(its)} items")
+            if st.button("Next ➜", type="primary", disabled=not (hdr and its)):
+                ss.flow_h, ss.flow_items, ss.flow_doc = hdr, its, None
+                ss.flow_step = 2
+                st.rerun()
+        return
+
+    h, items, doc_id = ss.flow_h, ss.flow_items, ss.flow_doc
+    # ---- step 2
+    if step == 2:
+        st.subheader(f"Order {h['order_no']}")
+        st.caption(f"{h['customer']}  |  {h['project']}")
+        st.markdown("**Type the quantity next to each item you are sending.**")
+        rem = remaining_for(doc_id, items)
+        chosen = qty_grid("flow_g", items, rem)
+        c1, c2 = st.columns(2)
+        if c1.button("⬅ Back"):
+            flow_reset()
+            st.rerun()
+        if c2.button("Next ➜", type="primary", disabled=chosen.empty):
+            ss.flow_pairs = [(int(r["Item"]), int(r["Qty this DN"])) for _, r in chosen.iterrows()]
+            ss.flow_step = 3
+            st.rerun()
+        return
+
+    # ---- step 3
+    st.subheader("Delivery details")
+    d = details_form("flow_d", h)
+    lines = snapshot(items, ss.flow_pairs)
+    st.metric("Total pieces", sum(l["qty"] for l in lines))
+    saved_no = ss.get("flow_saved")
+    b1, b2 = st.columns(2)
+    if b1.button("⬅ Back"):
+        ss.flow_step = 2
+        st.rerun()
+    if db:
+        da = d["da_no"]
+        bad = not re.fullmatch(r"[A-Za-z0-9_-]+", da or "")
+        taken = (not bad) and os.path.exists(adv_path(da)) and saved_no != da
+        if bad:
+            st.info("Type the Delivery Advice # to save it.")
+        if taken:
+            st.error(f"{da} is already saved. Open it in **4. Saved Delivery Advices** to edit it.")
+        if b2.button("💾 Save changes" if saved_no == da else "💾 Save Delivery Advice", type="primary",
+                     disabled=bad or taken):
+            save_advice(to_record(d, doc_id, lines))
+            ss.flow_saved = da
+            st.rerun()
+        if saved_no == da and not bad:
+            st.success(f"Saved as {da}. The quantities were taken out of the database.")
+            st.download_button("📥 Download Delivery Advice PDF", advice_pdf(d, lines),
+                               file_name=f"DELIVERY_ADVICE_{da}_{h['order_no']}.pdf",
+                               mime="application/pdf", type="primary")
+            if st.button("🆕 Make another Delivery Advice"):
+                flow_reset()
+                st.rerun()
+    else:
+        b2.download_button("📥 Download Delivery Advice PDF", advice_pdf(d, lines),
+                           file_name=f"DELIVERY_ADVICE_{d['da_no'] or 'NEW'}_{h['order_no']}.pdf",
+                           mime="application/pdf", type="primary")
+        if st.button("🆕 Start again"):
+            flow_reset()
+            st.rerun()
+
+
+# ---------------------------------------------------------------- 3: orders database
+def upload_ui():
+    st.write("Upload **Order Confirmation** or **Delivery Note** PDFs of any customer (many at once is "
+             "fine). The app reads every detail. Check it, fix anything wrong, then press **Save**.")
+    ups = st.file_uploader("PDFs", type=["pdf"], accept_multiple_files=True, key="db_up")
     for up in ups or []:
         key = f"{up.name}_{up.size}"
         try:
@@ -446,11 +723,11 @@ if page == "Upload Orders":
             hdr["destination"] = c7.text_input("Destination", hdr["destination"], key=key + "de")
             hdr["reference"] = st.text_input("Reference", hdr["reference"], key=key + "r")
             st.caption("Items (you can edit any cell, add or delete rows):")
-            df_it = pd.DataFrame(its, columns=["item_no", "ref", "width", "height",
-                                                "order_qty", "description"])
-            ed = st.data_editor(df_it, num_rows="dynamic", hide_index=True,
-                                use_container_width=True, key=key + "t")
-            if st.button("💾 Save", key=key + "s", type="primary"):
+            df_it = pd.DataFrame(its, columns=["item_no", "ref", "width", "height", "order_qty",
+                                               "description"])
+            ed = st.data_editor(df_it, num_rows="dynamic", hide_index=True, use_container_width=True,
+                                key=key + "t")
+            if st.button("💾 Save to database", key=key + "s", type="primary"):
                 ed = ed.dropna(subset=["item_no", "width", "height"])
                 final = [dict(item_no=int(r.item_no), ref=str(r.ref or ""), width=int(r.width),
                               height=int(r.height), order_qty=int(r.order_qty or 1),
@@ -462,187 +739,164 @@ if page == "Upload Orders":
                 else:
                     hdr["order_no"] = hdr["order_no"].strip()
                     save_doc(hdr, final, up.getvalue())
-                    st.success("Saved.")
-    st.divider()
-    st.markdown("**Saved in the system**")
+                    ss.flash = f"{up.name} saved to the database."
+                    st.rerun()
+
+
+def page_database():
+    st.subheader("Orders Database")
     idx = load_index()
-    if idx:
-        st.dataframe(pd.DataFrame([{
-            "Type": r["doc_type"], "Order": r["order_no"], "PI": r["pi_no"],
-            "Delivery Note": r["dn_no"], "Partial": r.get("partial_no", ""), "Customer": r["customer"],
-            "Items": r["n_items"]} for r in idx]), hide_index=True, use_container_width=True)
+    with st.expander("➕ Upload orders / delivery notes (PDF)", expanded=not idx):
+        upload_ui()
+    if not idx:
+        st.info("The database is empty. Upload your first order above.")
+        return
+    dm = delivered_map()
+    q = st.text_input("🔍 Search (order, PI, delivery note, customer, project)").strip().lower()
+    docs = [r for r in idx if not q or q in " ".join(
+        str(r.get(k, "")) for k in ("order_no", "pi_no", "dn_no", "partial_no", "customer", "project")).lower()]
+
+    summary, item_rows = [], []
+    for r in docs:
+        h, its = get_doc(r)
+        ordered = sum(i["order_qty"] for i in its)
+        deliv = sum(dm.get((r["doc_id"], i["item_no"]), {}).get("qty", 0) for i in its)
+        summary.append({"Type": r["doc_type"], "Order": r["order_no"], "PI": r["pi_no"],
+                        "Delivery Note": r["dn_no"], "Partial": r.get("partial_no", ""),
+                        "Customer": r["customer"], "Project": r["project"], "Items": len(its),
+                        "Ordered": ordered, "Delivered": deliv, "Available": ordered - deliv})
+        for i in its:
+            e = dm.get((r["doc_id"], i["item_no"]), dict(qty=0, das={}))
+            item_rows.append({"Order": r["order_no"], "Customer": r["customer"], "Item": i["item_no"],
+                              "Ref": i["ref"], "Size (W x H)": f"{i['width']} x {i['height']}",
+                              "Ordered": i["order_qty"], "Delivered": e["qty"],
+                              "Available": i["order_qty"] - e["qty"],
+                              "In Delivery Advice": ", ".join(f"{k} ({v})" for k, v in e["das"].items()),
+                              "_doc": r["doc_id"]})
+    st.markdown("**All orders**")
+    sdf = pd.DataFrame(summary)
+    st.dataframe(sdf, hide_index=True, use_container_width=True)
+    if summary:
+        t1, t2, t3 = st.columns(3)
+        t1.metric("Total ordered", int(sdf["Ordered"].sum()))
+        t2.metric("In delivery advices", int(sdf["Delivered"].sum()))
+        t3.metric("Available now", int(sdf["Available"].sum()))
+
+    st.markdown("**Items**")
+    labels = {r["doc_id"]: f"{r['order_no']} | {r['doc_type']} | {r['customer']}" for r in docs}
+    pick = st.selectbox("Show items of", ["All orders above"] + list(labels),
+                        format_func=lambda k: k if k == "All orders above" else labels[k])
+    idf = pd.DataFrame(item_rows)
+    if not idf.empty:
+        if pick != "All orders above":
+            idf = idf[idf["_doc"] == pick]
+        only = st.checkbox("Only items that still have quantity available")
+        if only:
+            idf = idf[idf["Available"] > 0]
+        st.dataframe(idf.drop(columns="_doc"), hide_index=True, use_container_width=True)
+
+    with st.expander("🗑 Delete an order from the database"):
+        victim = st.selectbox("Order to delete", list(labels), format_func=lambda k: labels[k], key="del_doc")
+        st.caption("Delivery advices already saved for it stay in **4. Saved Delivery Advices**.")
+        if st.checkbox("Yes, delete it") and st.button("Delete order"):
+            delete_doc(victim)
+            ss.flash = "Order deleted."
+            st.rerun()
+
+
+# ---------------------------------------------------------------- 4: saved delivery advices
+def page_advices():
+    st.subheader("Saved Delivery Advices")
+    recs = load_advices()
+    if not recs:
+        st.info("No delivery advice saved yet. Make one in **1. Make Delivery Advice**.")
+        return
+    st.dataframe(pd.DataFrame([{
+        "Delivery Advice #": r["da_no"], "Date": r["date"], "Order": r["order_no"],
+        "Customer": r["customer"], "Mode": r["mode"], "Truck": r["truck"], "Driver": r["driver"],
+        "Items": len(r["lines"]), "Pieces": sum(int(l["qty"]) for l in r["lines"])} for r in recs]),
+        hide_index=True, use_container_width=True)
+
+    st.markdown("**Open one to edit, download or delete**")
+    nos = [r["da_no"] for r in recs]
+    da = st.selectbox("Delivery Advice #", nos, label_visibility="collapsed")
+    rec = next(r for r in recs if r["da_no"] == da)
+    doc = doc_by_id(rec["doc_id"]) if rec.get("doc_id") else None
+    if doc:
+        h, items = get_doc(doc)
     else:
-        st.info("Nothing saved yet.")
-    st.stop()
+        st.warning("The order of this delivery advice is not in the database any more. "
+                   "You can edit the details and download it, but not change the quantities.")
+        h = dict(order_no=rec["order_no"], customer=rec["customer"], project=rec["project"],
+                 reference=rec["reference"], destination=rec["destination"])
+        items = [dict(item_no=l["item_no"], ref=l["ref"], width=l["width"], height=l["height"],
+                      order_qty=int(l["qty"]), description=l["description"]) for l in rec["lines"]]
+    key = f"edit_{da}"
+    d = details_form(key, h, rec)
+    st.markdown("**Items and quantities**")
+    rem = remaining_for(rec.get("doc_id"), items, exclude=da) if doc else {i["item_no"]: i["order_qty"] for i in items}
+    chosen = qty_grid(key + "_g", items, rem, preset={l["item_no"]: int(l["qty"]) for l in rec["lines"]})
+    lines = snapshot(items, [(int(r["Item"]), int(r["Qty this DN"])) for _, r in chosen.iterrows()])
 
-ss = st.session_state
-ss.setdefault("step", 1)
-ss.setdefault("lines", [])
-st.progress({1: 0.1, 2: 0.45, 3: 0.8}[ss.step],
-            text={1: "Step 1 of 3 - Order", 2: "Step 2 of 3 - Items & quantity",
-                  3: "Step 3 of 3 - Details & PDF"}[ss.step])
-
-# ---------------------------------------------------------------- STEP 1
-if ss.step == 1:
-    st.subheader("Which order?")
-    order_in = st.text_input("Order no. / PI no. / Delivery Note no. / Partial no.", placeholder="Order / PI / Delivery Note / Partial no.",
-                             max_chars=8)
-    path = None
-    if re.fullmatch(r"\d{8}", order_in.strip()):
-        hit = find_doc(order_in.strip())
-        if hit:
-            path = hit["path"]
-            st.success(f"Found: {hit['doc_type']}  |  Order {hit['order_no']}  |  "
-                       f"PI {hit['pi_no'] or '-'}  |  Delivery Note {hit['dn_no'] or '-'}  |  "
-                       f"Partial {hit.get('partial_no') or '-'}  |  "
-                       f"{hit['customer']}")
-        else:
-            st.error(f"{order_in.strip()} not found. "
-                     "Add it first in the menu on the left: **Upload Orders**.")
-    elif order_in.strip():
-        st.error("The number must be 8 digits.")
-
-    if st.button("Next ➜", type="primary", disabled=path is None):
-        ss.header, ss.items = get_doc(hit)
-        ss.order_no = ss.header["order_no"]
-        ss.lines = []
-        ss.pop("grid_df", None)
-        go(2)
+    new_no = d["da_no"]
+    bad = not re.fullmatch(r"[A-Za-z0-9_-]+", new_no or "")
+    taken = (not bad) and new_no != da and os.path.exists(adv_path(new_no))
+    if taken:
+        st.error(f"{new_no} is already used by another delivery advice.")
+    c1, c2, c3 = st.columns(3)
+    if c1.button("💾 Save changes", type="primary", disabled=bad or taken or not lines):
+        save_advice(to_record(d, rec.get("doc_id"), lines, rec.get("created")), old_no=da)
+        ss.flash = f"{new_no} updated."
         st.rerun()
+    if lines:
+        c2.download_button("📥 Download PDF", advice_pdf(d, lines),
+                           file_name=f"DELIVERY_ADVICE_{new_no}_{rec['order_no']}.pdf",
+                           mime="application/pdf")
+    with st.expander("🗑 Delete this delivery advice"):
+        st.caption("Its quantities go back to the database as available.")
+        if st.checkbox("Yes, delete it", key=key + "_yes") and st.button("Delete", key=key + "_del"):
+            delete_advice(da)
+            ss.flash = f"{da} deleted. Quantities are available again."
+            st.rerun()
 
-# ---------------------------------------------------------------- STEP 2
-elif ss.step == 2:
-    h, items = ss.header, ss["items"]
-    st.subheader(f"Order {ss.order_no}")
-    st.caption(f"{h['customer']}  |  {h['project']}")
-    delivered = load_log().get(str(ss.order_no), {})
 
-    def rem(i):
-        return i["order_qty"] - int(delivered.get(str(i["item_no"]), 0))
-
-    if "grid_df" not in ss or ss.get("grid_order") != ss.order_no:
-        ss.grid_df = pd.DataFrame([{
-            "Item": i["item_no"], "Size (W x H)": f"{i['width']} x {i['height']}", "Ref": i["ref"],
-            "Ordered": i["order_qty"], "Remaining": rem(i), "Qty this DN": 0} for i in items])
-        ss.grid_order, ss.grid_v = ss.order_no, 0
-
-    def current_grid():
-        """The grid including edits the user typed since the last refresh."""
-        df = ss.grid_df.copy()
-        state = st.session_state.get(f"grid{ss.grid_v}", {})
-        for r, ch in state.get("edited_rows", {}).items():
-            for c, v in ch.items():
-                df.loc[int(r), c] = v
-        df["Qty this DN"] = pd.to_numeric(df["Qty this DN"], errors="coerce").fillna(0).astype(int)
-        return df
-
-    def apply(df):
-        ss.grid_df = df
-        ss.grid_v += 1
-        st.rerun()
-
-    st.markdown("**Type the quantity next to each item you are sending.**")
-    q1, q2 = st.columns([3, 2])
-    rng = q1.text_input("Quick fill - item numbers", placeholder="e.g. 40-45, 49, 65",
-                        help="Sets the quantity to the remaining quantity for these items.")
-    b1, b2, b3 = st.columns(3)
-    if b1.button("⚡ Fill these items"):
-        want = parse_ranges(rng)
-        df = current_grid()
-        m = df["Item"].isin(want)
-        df.loc[m, "Qty this DN"] = df.loc[m, "Remaining"].clip(lower=0)
-        apply(df)
-    if b2.button("➕ Fill ALL remaining"):
-        df = current_grid()
-        df["Qty this DN"] = df["Remaining"].clip(lower=0)
-        apply(df)
-    if b3.button("🧹 Clear all"):
-        df = current_grid()
-        df["Qty this DN"] = 0
-        apply(df)
-
-    n = len(ss.grid_df)
-    edited = st.data_editor(
-        ss.grid_df, hide_index=True, use_container_width=True, key=f"grid{ss.grid_v}",
-        height=int(min(640, 36 * (n + 1) + 4)),
-        disabled=["Item", "Size (W x H)", "Ref", "Ordered", "Remaining"],
-        column_config={"Qty this DN": st.column_config.NumberColumn(min_value=0, step=1, required=True)},
-    )
-    edited = edited.copy()
-    edited["Qty this DN"] = pd.to_numeric(edited["Qty this DN"], errors="coerce").fillna(0).astype(int)
-    chosen = edited[edited["Qty this DN"] > 0]
-
-    by_no = {i["item_no"]: i for i in items}
-    tot_q = int(chosen["Qty this DN"].sum())
-    tot_a = sum(r["Qty this DN"] * by_no[r["Item"]]["width"] * by_no[r["Item"]]["height"] / 1e6
-                for _, r in chosen.iterrows())
-    m1, m2, m3 = st.columns(3)
-    m1.metric("Items selected", len(chosen))
-    m2.metric("Total pieces", tot_q)
-    m3.metric("Total area (m²)", f"{tot_a:.2f}")
-    over = chosen[chosen["Qty this DN"] > chosen["Remaining"]]
-    if not over.empty:
-        st.warning("More than the remaining quantity for item(s): " + ", ".join(map(str, over["Item"])))
-    if delivered and st.button("Reset 'delivered' record of this order"):
-        log = load_log()
-        log.pop(str(ss.order_no), None)
-        with open(LOG_FILE, "w", encoding="utf-8") as f:
-            json.dump(log, f, indent=2)
-        ss.pop("grid_df", None)
-        st.rerun()
-
-    c1, c2 = st.columns(2)
-    if c1.button("⬅ Back"):
-        reset()
-        st.rerun()
-    if c2.button("Next ➜", type="primary", disabled=chosen.empty):
-        ss.lines = [dict(item_no=int(r["Item"]), qty=int(r["Qty this DN"])) for _, r in chosen.iterrows()]
-        go(3)
-        st.rerun()
-
-# ---------------------------------------------------------------- STEP 3
-else:
-    h, items = ss.header, ss["items"]
-    by_no = {i["item_no"]: i for i in items}
-    st.subheader("Delivery details")
-    c1, c2 = st.columns(2)
-    dn_no = c1.text_input("Delivery Advice #")
-    delivery_date = c2.date_input("Delivery date", date.today())
-    c5, c6 = st.columns(2)
-    mode = c5.selectbox("Mode of shipment", ["OUTSOURCE", "IKK TRUCK", "EX FACTORY"])
-    destination = c6.text_input("Destination", h["destination"])
-    c3, c4 = st.columns(2)
-    truck = c3.text_input("Truck #")
-    driver = c4.text_input("Driver", "OUTSOURCE" if mode == "OUTSOURCE" else "", key=f"driver_{mode}")
-    with st.expander("More (customer / project / reference / terms)"):
-        customer = st.text_input("Customer", h["customer"])
-        project = st.text_input("Project", h["project"])
-        reference = st.text_input("Reference", h["reference"])
-        terms = st.text_input("Delivery / Shipment terms", "")
-
-    rows = []
-    for l in ss.lines:
-        it = by_no[l["item_no"]]
-        rows.append(dict(item_no=it["item_no"], ref=it["ref"], description=it["description"],
-                         qty=l["qty"], width=it["width"], height=it["height"]))
-    m1, m2 = st.columns(2)
-    m1.metric("Total pieces", sum(r["qty"] for r in rows))
-    m2.metric("Total area (m²)", f"{sum(r['qty'] * r['width'] * r['height'] / 1e6 for r in rows):.2f}")
-
-    d = dict(dn_no=dn_no, order_no=ss.order_no, customer=customer, project=project,
-             reference=reference, destination=destination, mode=mode, terms=terms,
-             delivery_date=delivery_date.strftime("%d-%b-%y"), truck=truck, driver=driver)
-    pdf_bytes = build_dn_pdf(d, rows)
-
-    b1, b2 = st.columns(2)
-    if b1.button("⬅ Back"):
-        go(2)
-        st.rerun()
-    b2.download_button("📥 Make Delivery Advice PDF", pdf_bytes, type="primary",
-                       file_name=f"DELIVERY_ADVICE_{dn_no or 'NEW'}_{ss.order_no}.pdf",
-                       mime="application/pdf",
-                       on_click=save_log, args=(ss.order_no, list(ss.lines)))
+# ---------------------------------------------------------------- 5: backup
+def page_backup():
+    st.subheader("Backup")
+    st.warning("The online app can lose its saved data when it restarts or is updated. "
+               "Download a backup after your work, and restore it here when the app is empty.")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for folder in (ORDERS_DIR, ADVICES_DIR):
+            for f in os.listdir(folder):
+                z.write(os.path.join(folder, f), os.path.join(os.path.basename(folder), f))
+    st.download_button("📥 Download backup (orders + delivery advices)", buf.getvalue(),
+                       file_name=f"delivery_advice_backup_{date.today():%Y%m%d}.zip",
+                       mime="application/zip", type="primary")
     st.divider()
-    if st.button("🆕 Start a new Delivery Advice"):
-        reset()
+    up = st.file_uploader("Restore from a backup file", type=["zip"])
+    if up and st.button("Restore"):
+        n = 0
+        with zipfile.ZipFile(io.BytesIO(up.getvalue())) as z:
+            for name in z.namelist():
+                parts = name.replace("\\", "/").split("/")
+                if len(parts) == 2 and parts[0] in ("orders", "advices") and parts[1]:
+                    target = os.path.join(ORDERS_DIR if parts[0] == "orders" else ADVICES_DIR,
+                                          os.path.basename(parts[1]))
+                    with open(target, "wb") as f:
+                        f.write(z.read(name))
+                    n += 1
+        ss.flash = f"Restored {n} files."
         st.rerun()
+
+
+if page == PAGES[0]:
+    page_make(True)
+elif page == PAGES[1]:
+    page_make(False)
+elif page == PAGES[2]:
+    page_database()
+elif page == PAGES[3]:
+    page_advices()
+else:
+    page_backup()
