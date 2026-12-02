@@ -104,7 +104,7 @@ def parse_order_pdf(blob: bytes):
             break
     if not cust_full:
         cust_full = grab(r"^Customer\s*:\s*(.+)$")
-    m = re.search(r"-\s*([A-Za-z0-9 &.]+)$", cust_full)
+    m = re.search(r"\)\s*-\s*([A-Za-z0-9 &.]+)$", cust_full)     # only "(SHORT)- SHORT" is shortened
     customer = (m.group(1) if m else cust_full).strip()
     delivered_to = grab(r"Delivered To:[ \t]*(.*)$") or grab(r"Destination:[ \t]*(.*)$")
     destination = re.split(r"\s*[–—-]\s*", delivered_to)[0]
