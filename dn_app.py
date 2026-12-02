@@ -79,6 +79,8 @@ def parse_order_pdf(blob: bytes):
 
     if re.search(r"ORDER CONFIRMATION", text, re.I):
         doc_type = "Order Confirmation"
+    elif re.search(r"WORK ORDER", text, re.I):
+        doc_type = "Work Order"
     elif re.search(r"DELIVERY NOTE", text, re.I):
         doc_type = "Delivery Note"
     else:
@@ -114,20 +116,25 @@ def parse_order_pdf(blob: bytes):
         doc_type=doc_type, order_no=order_no, pi_no=pi_no, dn_no=dn_no, partial_no=partial_no,
         customer=customer,
         project=grab(r"^Project:[ \t]*(.*)$"),
-        reference=re.sub(r"\s*\(FACTORY DELIVERY\)\s*$", "", grab(r"^Reference:[ \t]*(.*)$")).strip(),
+        reference=re.sub(r"\s*\((?:FACTORY\s+)?DELIVER[A-Z ]*\)?\s*$", "", grab(r"^Reference:[ \t]*(.*)$"),
+                         flags=re.I).strip(),
         destination=destination,
     )
 
-    # items start after the table heading "Width Height" (fallback: "Order nr." / "P.O.:")
-    start = next((i for i, l in enumerate(lines) if re.match(r"width\s+height\s*$", l, re.I)), None)
+    # items start after the table heading "Width Height ..." (fallback: "Order nr." / "P.O.:" line)
+    HEAD_RE = re.compile(r"width\s+height\b", re.I)
+    start = next((i for i, l in enumerate(lines) if HEAD_RE.match(l)), None)
+    started = start is not None
     items, desc_lines, last_desc, last_was_item = [], [], "", False
     for i, l in enumerate(lines):
-        if start is not None and i <= start:
+        if start is not None:
+            if i <= start:
+                continue
+        elif not started:
+            if re.match(r"(order nr|p\.o\.?:)", l, re.I):
+                started = True
             continue
-        if start is None and not items and not re.match(r"(order nr|p\.o\.?:)", l, re.I) \
-                and not desc_lines:
-            continue
-        if re.match(r"width\s+height\s*$", l, re.I):          # table heading repeated on page 2
+        if HEAD_RE.match(l):                                   # table heading repeated on page 2
             desc_lines, last_was_item = [], False
             continue
         it = parse_item_line(l)
@@ -324,7 +331,7 @@ ss = st.session_state
 
 # ---------------------------------------------------------------- orders
 def save_doc(header, items, pdf_bytes=None):
-    prefix = "OC" if header["doc_type"] == "Order Confirmation" else "DN"
+    prefix = {"Order Confirmation": "OC", "Work Order": "WO"}.get(header["doc_type"], "DN")
     name = f"{prefix}_{header.get('dn_no') or header['order_no']}"
     with open(os.path.join(ORDERS_DIR, name + ".json"), "w", encoding="utf-8") as f:
         json.dump(dict(header=header, items=items), f, ensure_ascii=False, indent=1)
@@ -626,7 +633,7 @@ def page_make(db):
         else:
             st.subheader("Upload the PDF")
             st.caption("One-time use. Nothing is saved and no quantities are tracked.")
-            up = st.file_uploader("Order Confirmation or Delivery Note PDF", type=["pdf"])
+            up = st.file_uploader("Order Confirmation, Work Order or Delivery Note PDF", type=["pdf"])
             hdr = its = None
             if up:
                 try:
@@ -704,8 +711,9 @@ def page_make(db):
 
 # ---------------------------------------------------------------- 3: orders database
 def upload_ui():
-    st.write("Upload **Order Confirmation** or **Delivery Note** PDFs of any customer (many at once is "
-             "fine). The app reads every detail. Check it, fix anything wrong, then press **Save**.")
+    st.write("Upload **Order Confirmation**, **Work Order** or **Delivery Note** PDFs of any customer "
+             "(many at once is fine). The app reads every detail. Check it, fix anything wrong, then "
+             "press **Save**.")
     ups = st.file_uploader("PDFs", type=["pdf"], accept_multiple_files=True, key="db_up")
     for up in ups or []:
         key = f"{up.name}_{up.size}"
