@@ -472,7 +472,7 @@ def qty_grid(key, items, rem, preset=None):
     if gk not in ss:
         ss[gk] = pd.DataFrame([{
             "Item": i["item_no"], "Size (W x H)": f"{i['width']} x {i['height']}", "Ref": i["ref"],
-            "Ordered": i["order_qty"], "Available": rem[i["item_no"]],
+            "Ordered": i["order_qty"], "Available": max(0, rem[i["item_no"]]),
             "Qty this DN": (preset or {}).get(i["item_no"], 0)} for i in items])
         ss[vk] = 0
 
@@ -508,6 +508,7 @@ def qty_grid(key, items, rem, preset=None):
         apply(df)
 
     n = len(ss[gk])
+    alert = st.empty()          # red box shown above the grid when a quantity is too big
     edited = st.data_editor(
         ss[gk], hide_index=True, use_container_width=True, key=f"{key}_grid{ss[vk]}",
         height=int(min(640, 36 * (n + 1) + 4)),
@@ -525,7 +526,14 @@ def qty_grid(key, items, rem, preset=None):
     m3.metric("Total area (m²)", f"{tot_a:.2f}")
     over = chosen[chosen["Qty this DN"] > chosen["Available"]]
     if not over.empty:
-        st.warning("More than the available quantity for item(s): " + ", ".join(map(str, over["Item"])))
+        msg = "  \n".join(
+            f"🔴 **Item {int(r['Item'])}**: you typed **{int(r['Qty this DN'])}** but only "
+            f"**{int(r['Available'])}** available" for _, r in over.iterrows())
+        alert.error(msg)
+        red = over[["Item", "Ref", "Available", "Qty this DN"]].style.apply(
+            lambda row: ["background-color: #ff4b4b; color: white"] * len(row), axis=1)
+        st.caption("Items with too much quantity:")
+        st.dataframe(red, hide_index=True, use_container_width=True)
     return chosen
 
 
@@ -761,16 +769,17 @@ def page_database():
         h, its = get_doc(r)
         ordered = sum(i["order_qty"] for i in its)
         deliv = sum(dm.get((r["doc_id"], i["item_no"]), {}).get("qty", 0) for i in its)
+        avail = sum(max(0, i["order_qty"] - dm.get((r["doc_id"], i["item_no"]), {}).get("qty", 0)) for i in its)
         summary.append({"Type": r["doc_type"], "Order": r["order_no"], "PI": r["pi_no"],
                         "Delivery Note": r["dn_no"], "Partial": r.get("partial_no", ""),
                         "Customer": r["customer"], "Project": r["project"], "Items": len(its),
-                        "Ordered": ordered, "Delivered": deliv, "Available": ordered - deliv})
+                        "Ordered": ordered, "Delivered": deliv, "Available": avail})
         for i in its:
             e = dm.get((r["doc_id"], i["item_no"]), dict(qty=0, das={}))
             item_rows.append({"Order": r["order_no"], "Customer": r["customer"], "Item": i["item_no"],
                               "Ref": i["ref"], "Size (W x H)": f"{i['width']} x {i['height']}",
                               "Ordered": i["order_qty"], "Delivered": e["qty"],
-                              "Available": i["order_qty"] - e["qty"],
+                              "Available": max(0, i["order_qty"] - e["qty"]),
                               "In Delivery Advice": ", ".join(f"{k} ({v})" for k, v in e["das"].items()),
                               "_doc": r["doc_id"]})
     st.markdown("**All orders**")
