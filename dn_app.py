@@ -1,99 +1,3 @@
-                continue
-            c1, c2, c3, c4 = st.columns(4)
-            hdr["order_no"] = c1.text_input("Work order", hdr["order_no"], key=key + "o")
-            hdr["pi_no"] = c2.text_input("PI no.", hdr["pi_no"], key=key + "p")
-            hdr["dn_no"] = c3.text_input("Delivery note no.", hdr["dn_no"], key=key + "d")
-            hdr["partial_no"] = c4.text_input("Partial no.", hdr["partial_no"], key=key + "pa")
-            c5, c6, c7 = st.columns(3)
-            hdr["customer"] = c5.text_input("Customer", hdr["customer"], key=key + "c")
-            hdr["project"] = c6.text_input("Project", hdr["project"], key=key + "pr")
-            hdr["destination"] = c7.text_input("Destination", hdr["destination"], key=key + "de")
-            hdr["reference"] = st.text_input("Reference", hdr["reference"], key=key + "r")
-            st.caption("Items (you can edit any cell, add or delete rows):")
-            df_it = pd.DataFrame(its, columns=["item_no", "ref", "width", "height", "order_qty",
-                                               "description"])
-            ed = st.data_editor(df_it, num_rows="dynamic", hide_index=True, use_container_width=True,
-                                key=key + "t")
-            if st.button("💾 Save to database", key=key + "s", type="primary"):
-                ed = ed.dropna(subset=["item_no", "width", "height"])
-                final = [dict(item_no=int(r.item_no), ref=str(r.ref or ""), width=int(r.width),
-                              height=int(r.height), order_qty=int(r.order_qty or 1),
-                              description=str(r.description or "")) for r in ed.itertuples()]
-                if not re.fullmatch(r"\d{8}", hdr["order_no"].strip()):
-                    st.error("Work order must be 8 digits.")
-                elif not final:
-                    st.error("No items to save.")
-                else:
-                    hdr["order_no"] = hdr["order_no"].strip()
-                    save_doc(hdr, final, up.getvalue())
-                    ss.flash = f"{up.name} saved to the database."
-                    st.rerun()
-
-
-def page_database():
-    st.subheader("Orders Database")
-    idx = load_index()
-    with st.expander("➕ Upload orders / delivery notes (PDF)", expanded=not idx):
-        upload_ui()
-    if not idx:
-        st.info("The database is empty. Upload your first order above.")
-        return
-    dm = delivered_map()
-    q = st.text_input("🔍 Search (order, PI, delivery note, customer, project)").strip().lower()
-    docs = [r for r in idx if not q or q in " ".join(
-        str(r.get(k, "")) for k in ("order_no", "pi_no", "dn_no", "partial_no", "customer", "project")).lower()]
-
-    summary, item_rows = [], []
-    for r in docs:
-        h, its = get_doc(r)
-        ordered = sum(i["order_qty"] for i in its)
-        deliv = sum(dm.get((r["doc_id"], i["item_no"]), {}).get("qty", 0) for i in its)
-        avail = sum(max(0, i["order_qty"] - dm.get((r["doc_id"], i["item_no"]), {}).get("qty", 0)) for i in its)
-        summary.append({"Type": r["doc_type"], "Order": r["order_no"], "PI": r["pi_no"],
-                        "Delivery Note": r["dn_no"], "Partial": r.get("partial_no", ""),
-                        "Customer": r["customer"], "Project": r["project"], "Items": len(its),
-                        "Ordered": ordered, "Delivered": deliv, "Available": avail})
-        for i in its:
-            e = dm.get((r["doc_id"], i["item_no"]), dict(qty=0, das={}))
-            item_rows.append({"Order": r["order_no"], "Customer": r["customer"], "Item": i["item_no"],
-                              "Ref": i["ref"], "Size (W x H)": f"{i['width']} x {i['height']}",
-                              "Ordered": i["order_qty"], "Delivered": e["qty"],
-                              "Available": max(0, i["order_qty"] - e["qty"]),
-                              "In Delivery Advice": ", ".join(f"{k} ({v})" for k, v in e["das"].items()),
-                              "_doc": r["doc_id"]})
-    st.markdown("**All orders**")
-    sdf = pd.DataFrame(summary)
-    st.dataframe(sdf, hide_index=True, use_container_width=True)
-    if summary:
-        t1, t2, t3 = st.columns(3)
-        t1.metric("Total ordered", int(sdf["Ordered"].sum()))
-        t2.metric("In delivery advices", int(sdf["Delivered"].sum()))
-        t3.metric("Available now", int(sdf["Available"].sum()))
-
-    st.markdown("**Items**")
-    labels = {r["doc_id"]: f"{r['order_no']} | {r['doc_type']} | {r['customer']}" for r in docs}
-    pick = st.selectbox("Show items of", ["All orders above"] + list(labels),
-                        format_func=lambda k: k if k == "All orders above" else labels[k])
-    idf = pd.DataFrame(item_rows)
-    if not idf.empty:
-        if pick != "All orders above":
-            idf = idf[idf["_doc"] == pick]
-        only = st.checkbox("Only items that still have quantity available")
-        if only:
-            idf = idf[idf["Available"] > 0]
-        st.dataframe(idf.drop(columns="_doc"), hide_index=True, use_container_width=True)
-
-    with st.expander("🗑 Delete an order from the database"):
-        victim = st.selectbox("Order to delete", list(labels), format_func=lambda k: labels[k], key="del_doc")
-        st.caption("Delivery advices already saved for it stay in **4. Saved Delivery Advices**.")
-        if st.checkbox("Yes, delete it") and st.button("Delete order"):
-            delete_doc(victim)
-            ss.flash = "Order deleted."
-            st.rerun()
-
-
-# ---------------------------------------------------------------- 4: saved delivery advices
-def page_advices():
     st.subheader("Saved Delivery Advices")
     recs = load_advices()
     if not recs:
@@ -190,3 +94,20 @@ def page_backup():
                 if len(parts) == 2 and parts[0] in ("orders", "advices") and parts[1]:
                     target = os.path.join(ORDERS_DIR if parts[0] == "orders" else ADVICES_DIR,
                                           os.path.basename(parts[1]))
+                    with open(target, "wb") as f:
+                        f.write(z.read(name))
+                    n += 1
+        ss.flash = f"Restored {n} files."
+        st.rerun()
+
+
+if page == PAGES[0]:
+    page_make(True)
+elif page == PAGES[1]:
+    page_make(False)
+elif page == PAGES[2]:
+    page_database()
+elif page == PAGES[3]:
+    page_advices()
+else:
+    page_backup()
