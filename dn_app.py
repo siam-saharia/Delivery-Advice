@@ -48,7 +48,14 @@ SIGN_IMG = next(
 BG_IMG = next(
     (
         p
-        for name in ("bg.webp", "bg.jpg", "bg.jpeg", "bg.png", "unnamed_e0f4a1a1.webp")
+        for name in (
+            "bg.webp",
+            "bg.jpg",
+            "bg.jpeg",
+            "bg.png",
+            "unnamed.webp",
+            "unnamed_e0f4a1a1.webp",
+        )
         for p in (_find_img(name),)
         if os.path.exists(p)
     ),
