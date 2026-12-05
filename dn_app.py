@@ -1661,63 +1661,63 @@ def upload_ui():
             st.rerun()
 
 # ---------------------------------------------------------------- 3: orders database (Admin Only)
-def upload_ui():
-    st.write(
-        "Upload **Order Confirmation**, **Work Order** or **Delivery Note** PDFs of any customer "
-        "(many at once is fine). Multiple Delivery Notes (`170...` / `180...`) sharing the same "
-        "Original Order Nr. (`120...`) are automatically merged together under that Order."
-    )
-    ups = st.file_uploader("PDFs", type=["pdf"], accept_multiple_files=True, key="db_up")
-    for up in ups or []:
-        key = f"{up.name}_{up.size}"
-        try:
-            hdr, its = parse_order_pdf(up.getvalue())
-        except Exception as e:
-            st.error(f"{up.name}: could not read ({e}).")
-            continue
-        label = (
-            f"{up.name}  -  {hdr['doc_type']}  |  Order {hdr['order_no'] or '?'}  |  "
-            f"DN {hdr['dn_no'] or '-'}  |  {len(its)} items read"
-        )
-        with st.expander(label, expanded=len(ups) == 1):
-            if not hdr["order_no"] and not its:
-                st.error("No text found in this PDF (maybe a scanned picture).")
-                continue
-            c1, c2, c3, c4 = st.columns(4)
-            hdr["order_no"] = c1.text_input("Original Order / Work order (120...)", hdr["order_no"], key=key + "o")
-            hdr["pi_no"] = c2.text_input("PI no.", hdr["pi_no"], key=key + "p")
-            hdr["dn_no"] = c3.text_input("Delivery note no. (170...)", hdr["dn_no"], key=key + "d")
-            hdr["partial_no"] = c4.text_input("Partial Order nr. (180...)", hdr["partial_no"], key=key + "pa")
-            c5, c6, c7 = st.columns(3)
-            hdr["customer"] = c5.text_input("Customer", hdr["customer"], key=key + "c")
-            hdr["project"] = c6.text_input("Project", hdr["project"], key=key + "pr")
-            hdr["destination"] = c7.text_input("Destination", hdr["destination"], key=key + "de")
-            hdr["reference"] = st.text_input("Reference", hdr["reference"], key=key + "r")
-            st.caption("Items (you can edit any cell, add or delete rows):")
-            df_it = pd.DataFrame(its, columns=["item_no", "ref", "width", "height", "order_qty", "description"])
-            ed = st.data_editor(df_it, num_rows="dynamic", hide_index=True, use_container_width=True, key=key + "t")
-            if st.button("💾 Save & Merge into Order", key=key + "s", type="primary"):
-                ed = ed.dropna(subset=["item_no", "width", "height"])
-                final = [
-                    dict(
-                        item_no=int(r.item_no),
-                        ref=str(r.ref or ""),
-                        width=int(r.width),
-                        height=int(r.height),
-                        order_qty=int(r.order_qty or 1),
-                        description=str(r.description or ""),
-                    )
-                    for r in ed.itertuples()
-                ]
-                if not re.fullmatch(r"\d{8}", hdr["order_no"].strip()):
-                    st.error("Original Order / Work order must be 8 digits.")
-                elif not final:
-                    st.error("No items to save.")
-                else:
-                    hdr["order_no"] = hdr["order_no"].strip()
-                    save_doc(hdr, final, up.getvalue())
-                    ss.flash = f"{up.name} saved and merged under Order {hdr['order_no']}."
-                    st.rerun()
+# def upload_ui():
+#     st.write(
+#         "Upload **Order Confirmation**, **Work Order** or **Delivery Note** PDFs of any customer "
+#         "(many at once is fine). Multiple Delivery Notes (`170...` / `180...`) sharing the same "
+#         "Original Order Nr. (`120...`) are automatically merged together under that Order."
+#     )
+#     ups = st.file_uploader("PDFs", type=["pdf"], accept_multiple_files=True, key="db_up")
+#     for up in ups or []:
+#         key = f"{up.name}_{up.size}"
+#         try:
+#             hdr, its = parse_order_pdf(up.getvalue())
+#         except Exception as e:
+#             st.error(f"{up.name}: could not read ({e}).")
+#             continue
+#         label = (
+#             f"{up.name}  -  {hdr['doc_type']}  |  Order {hdr['order_no'] or '?'}  |  "
+#             f"DN {hdr['dn_no'] or '-'}  |  {len(its)} items read"
+#         )
+#         with st.expander(label, expanded=len(ups) == 1):
+#             if not hdr["order_no"] and not its:
+#                 st.error("No text found in this PDF (maybe a scanned picture).")
+#                 continue
+#             c1, c2, c3, c4 = st.columns(4)
+#             hdr["order_no"] = c1.text_input("Original Order / Work order (120...)", hdr["order_no"], key=key + "o")
+#             hdr["pi_no"] = c2.text_input("PI no.", hdr["pi_no"], key=key + "p")
+#             hdr["dn_no"] = c3.text_input("Delivery note no. (170...)", hdr["dn_no"], key=key + "d")
+#             hdr["partial_no"] = c4.text_input("Partial Order nr. (180...)", hdr["partial_no"], key=key + "pa")
+#             c5, c6, c7 = st.columns(3)
+#             hdr["customer"] = c5.text_input("Customer", hdr["customer"], key=key + "c")
+#             hdr["project"] = c6.text_input("Project", hdr["project"], key=key + "pr")
+#             hdr["destination"] = c7.text_input("Destination", hdr["destination"], key=key + "de")
+#             hdr["reference"] = st.text_input("Reference", hdr["reference"], key=key + "r")
+#             st.caption("Items (you can edit any cell, add or delete rows):")
+#             df_it = pd.DataFrame(its, columns=["item_no", "ref", "width", "height", "order_qty", "description"])
+#             ed = st.data_editor(df_it, num_rows="dynamic", hide_index=True, use_container_width=True, key=key + "t")
+#             if st.button("💾 Save & Merge into Order", key=key + "s", type="primary"):
+#                 ed = ed.dropna(subset=["item_no", "width", "height"])
+#                 final = [
+#                     dict(
+#                         item_no=int(r.item_no),
+#                         ref=str(r.ref or ""),
+#                         width=int(r.width),
+#                         height=int(r.height),
+#                         order_qty=int(r.order_qty or 1),
+#                         description=str(r.description or ""),
+#                     )
+#                     for r in ed.itertuples()
+#                 ]
+#                 if not re.fullmatch(r"\d{8}", hdr["order_no"].strip()):
+#                     st.error("Original Order / Work order must be 8 digits.")
+#                 elif not final:
+#                     st.error("No items to save.")
+#                 else:
+#                     hdr["order_no"] = hdr["order_no"].strip()
+#                     save_doc(hdr, final, up.getvalue())
+#                     ss.flash = f"{up.name} saved and merged under Order {hdr['order_no']}."
+#                     st.rerun()
 
 
 def page_database():
