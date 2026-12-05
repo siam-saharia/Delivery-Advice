@@ -423,6 +423,7 @@ def customer_by_position(page):
     return " ".join(w["text"] for w in sorted(line, key=lambda w: w["x0"]))
 
 
+@st.cache_data(show_spinner=False)
 def parse_order_pdf(blob: bytes):
     with pdfplumber.open(io.BytesIO(blob)) as pdf:
         lines = []
@@ -1379,6 +1380,8 @@ if ss.get("page_prev") != page:
     ss.page_prev = page
 if ss.get("flash"):
     st.success(ss.pop("flash"))
+if ss.get("flash_err"):
+    st.error(ss.pop("flash_err"))
 
 
 # ---------------------------------------------------------------- 1 & 2: make a delivery advice
@@ -1523,7 +1526,139 @@ def page_make(db):
         if st.button("🆕 Start again"):
             flow_reset()
             st.rerun()
+def upload_ui():
+    st.write(
+        "Upload **Order Confirmation**, **Work Order** or **Delivery Note** PDFs of any customer "
+        "(many at once is fine). Multiple Delivery Notes (`170...` / `180...`) sharing the same "
+        "Original Order Nr. (`120...`) are automatically merged together under that Order."
+    )
+    ups = st.file_uploader("PDFs", type=["pdf"], accept_multiple_files=True, key="db_up")
+    if not ups:
+        ss.pop("db_saved_keys", None)
+        return
 
+    saved_keys = ss.setdefault("db_saved_keys", set())
+
+    save_all = False
+    if len(ups) > 1:
+        top1, top2 = st.columns([3, 1.5])
+        top1.caption(f"{len(ups)} PDFs loaded ({len(saved_keys)} saved in this batch)")
+        save_all = top2.button(
+            "💾 Save & Merge ALL",
+            key="db_save_all",
+            type="primary",
+            use_container_width=True,
+        )
+
+    batch_entries = []
+
+    for idx, up in enumerate(ups):
+        key = f"{up.name}_{up.size}_{idx}"
+        try:
+            hdr, its = parse_order_pdf(up.getvalue())
+            hdr, its = dict(hdr), [dict(x) for x in its]
+        except Exception as e:
+            st.error(f"{up.name}: could not read ({e}).")
+            continue
+
+        is_saved = key in saved_keys
+        status_icon = "✅ " if is_saved else ""
+        label = (
+            f"{status_icon}{up.name}  -  {hdr['doc_type']}  |  Order {hdr['order_no'] or '?'}  |  "
+            f"DN {hdr['dn_no'] or '-'}  |  {len(its)} items read"
+        )
+
+        col_exp, col_btn = st.columns([5.5, 1.2])
+        no_text = not hdr["order_no"] and not its
+
+        if no_text:
+            with col_exp:
+                with st.expander(label, expanded=len(ups) == 1):
+                    st.error("No text found in this PDF (maybe a scanned picture).")
+            with col_btn:
+                st.button("💾 Save", key=key + "side", disabled=True, use_container_width=True)
+            continue
+
+        with col_exp:
+            with st.expander(label, expanded=len(ups) == 1):
+                c1, c2, c3, c4 = st.columns(4)
+                hdr["order_no"] = c1.text_input("Original Order / Work order (120...)", hdr["order_no"], key=key + "o")
+                hdr["pi_no"] = c2.text_input("PI no.", hdr["pi_no"], key=key + "p")
+                hdr["dn_no"] = c3.text_input("Delivery note no. (170...)", hdr["dn_no"], key=key + "d")
+                hdr["partial_no"] = c4.text_input("Partial Order nr. (180...)", hdr["partial_no"], key=key + "pa")
+                c5, c6, c7 = st.columns(3)
+                hdr["customer"] = c5.text_input("Customer", hdr["customer"], key=key + "c")
+                hdr["project"] = c6.text_input("Project", hdr["project"], key=key + "pr")
+                hdr["destination"] = c7.text_input("Destination", hdr["destination"], key=key + "de")
+                hdr["reference"] = st.text_input("Reference", hdr["reference"], key=key + "r")
+                st.caption("Items (you can edit any cell, add or delete rows):")
+                df_it = pd.DataFrame(its, columns=["item_no", "ref", "width", "height", "order_qty", "description"])
+                ed = st.data_editor(df_it, num_rows="dynamic", hide_index=True, use_container_width=True, key=key + "t")
+                inside_save = st.button("💾 Save & Merge into Order", key=key + "s", type="primary")
+
+        with col_btn:
+            side_save = st.button(
+                "✅ Saved" if is_saved else "💾 Save",
+                key=key + "side",
+                type="secondary" if is_saved else "primary",
+                use_container_width=True,
+            )
+
+        ed_clean = ed.copy()
+        for col in ("item_no", "width", "height"):
+            ed_clean[col] = pd.to_numeric(ed_clean[col], errors="coerce")
+        ed_clean = ed_clean.dropna(subset=["item_no", "width", "height"])
+        ed_clean["order_qty"] = pd.to_numeric(ed_clean["order_qty"], errors="coerce").fillna(1)
+
+        final = [
+            dict(
+                item_no=int(r.item_no),
+                ref=str("" if pd.isna(r.ref) else r.ref),
+                width=int(r.width),
+                height=int(r.height),
+                order_qty=int(r.order_qty),
+                description=str("" if pd.isna(r.description) else r.description),
+            )
+            for r in ed_clean.itertuples()
+        ]
+
+        if side_save or inside_save:
+            if not re.fullmatch(r"\d{8}", hdr["order_no"].strip()):
+                st.error(f"{up.name}: Original Order / Work order must be 8 digits.")
+            elif not final:
+                st.error(f"{up.name}: No items to save.")
+            else:
+                hdr["order_no"] = hdr["order_no"].strip()
+                save_doc(hdr, final, up.getvalue())
+                saved_keys.add(key)
+                ss.flash = f"{up.name} saved and merged under Order {hdr['order_no']}."
+                st.rerun()
+
+        batch_entries.append((key, up.name, hdr, final, up.getvalue()))
+
+    if save_all:
+        saved_count, errors = 0, []
+        for key, name, hdr, final, blob in batch_entries:
+            if key in saved_keys:
+                continue
+            ord_no = hdr["order_no"].strip()
+            if not re.fullmatch(r"\d{8}", ord_no):
+                errors.append(f"{name} (Order '{ord_no}' is not 8 digits)")
+                continue
+            if not final:
+                errors.append(f"{name} (no items)")
+                continue
+            hdr["order_no"] = ord_no
+            save_doc(hdr, final, blob)
+            saved_keys.add(key)
+            saved_count += 1
+
+        if saved_count:
+            ss.flash = f"Saved and merged {saved_count} PDF(s) into Orders Database."
+        if errors:
+            ss.flash_err = "Skipped: " + "; ".join(errors)
+        if saved_count or errors:
+            st.rerun()
 
 # ---------------------------------------------------------------- 3: orders database (Admin Only)
 def upload_ui():
