@@ -1575,7 +1575,16 @@ def page_make(db):
             file_name=f"DELIVERY_ADVICE_{d['da_no'] or 'NEW'}_{h['order_no']}.pdf",
             mime="application/pdf",
             type="primary",
+            on_click=_bump_da_counter,   # <-- ADD THIS LINE
+            args=(d["da_no"],),          # <-- ADD THIS LINE
         )
+        # b2.download_button(
+        #     "📥 Download Delivery Advice PDF",
+        #     advice_pdf(d, lines),
+        #     file_name=f"DELIVERY_ADVICE_{d['da_no'] or 'NEW'}_{h['order_no']}.pdf",
+        #     mime="application/pdf",
+        #     type="primary",
+        # )
         if st.button("🆕 Start again"):
             flow_reset()
             st.rerun()
