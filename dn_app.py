@@ -1284,21 +1284,42 @@ def qty_grid(key, items, rem, preset=None):
     return chosen
 
 
+# def details_form(key, h, rec=None):
+#     r = rec or {}
+#     c1, c2 = st.columns(2)
+#     da_no = c1.text_input("Delivery Advice #", r.get("da_no", ""), key=f"{key}_da")
+#     dt = c2.date_input(
+#         "Delivery date",
+#         datetime.strptime(r["date"], "%Y-%m-%d").date() if r.get("date") else date.today(),
+#         key=f"{key}_dt",
+#     )
+#     c5, c6 = st.columns(2)
+#     mode = c5.selectbox(
+#         "Mode of shipment",
+#         MODES,
+#         index=MODES.index(r["mode"]) if r.get("mode") in MODES else 0,
+#         key=f"{key}_mode",
 def details_form(key, h, rec=None):
     r = rec or {}
+    user_is_admin = ss.get("auth_user", {}).get("role") == "admin"
+    if rec is None:
+        if "flow_da_no" not in ss or (
+            not ss.get("flow_saved") and os.path.exists(adv_path(ss["flow_da_no"]))
+        ):
+            ss["flow_da_no"] = next_da_number()
+            ss.pop(f"{key}_da", None)
+        default_da = ss["flow_da_no"]
+    else:
+        default_da = str(r.get("da_no", ""))
     c1, c2 = st.columns(2)
-    da_no = c1.text_input("Delivery Advice #", r.get("da_no", ""), key=f"{key}_da")
-    dt = c2.date_input(
-        "Delivery date",
-        datetime.strptime(r["date"], "%Y-%m-%d").date() if r.get("date") else date.today(),
-        key=f"{key}_dt",
+    da_val = c1.text_input(
+        "Delivery Advice #",
+        default_da,
+        key=f"{key}_da",
+        disabled=not user_is_admin,
     )
-    c5, c6 = st.columns(2)
-    mode = c5.selectbox(
-        "Mode of shipment",
-        MODES,
-        index=MODES.index(r["mode"]) if r.get("mode") in MODES else 0,
-        key=f"{key}_mode",
+    da_no = da_val if user_is_admin else default_da
+    dt = c2.date_input(   # <-- keep this line and everything below unchanged!
     )
     destination = c6.text_input("Destination", r.get("destination", h["destination"]), key=f"{key}_dest")
     c3, c4 = st.columns(2)
