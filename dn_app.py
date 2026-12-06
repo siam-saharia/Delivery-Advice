@@ -62,9 +62,11 @@ BG_IMG = next(
     "",
 )
 
-ORDERS_DIR = os.path.join(HERE, "orders")
+# ORDERS_DIR = os.path.join(HERE, "orders")
+ADVICES_DIR = os.path.join(HERE, "advices")
 ADVICES_DIR = os.path.join(HERE, "advices")AUTH_FILE = os.path.join(HERE, "auth_config.json")
-DA_COUNTER_FILE = os.path.join(HERE, "da_counter.json")
+AUTH_FILE = os.path.join(HERE, "auth_config.json")
+# DA_COUNTER_FILE = os.path.join(HERE, "da_counter.json")
 DA_START_NO = 20000644
 os.makedirs(ORDERS_DIR, exist_ok=True)
 os.makedirs(ADVICES_DIR, exist_ok=True)
