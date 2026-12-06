@@ -1045,11 +1045,42 @@ def load_advices():
     return sorted(out, key=lambda r: r.get("created", ""), reverse=True)
 
 
+def _read_da_counter() -> int:
+    try:
+        with open(DA_COUNTER_FILE, "r", encoding="utf-8") as fh:
+            val = int(json.load(fh).get("next_da", DA_START_NO))
+            return max(DA_START_NO, val)
+    except Exception:
+        return DA_START_NO
+
+
+def _write_da_counter(next_val: int):
+    with open(DA_COUNTER_FILE, "w", encoding="utf-8") as fh:
+        json.dump({"next_da": max(DA_START_NO, int(next_val))}, fh)
+
+
+def _bump_da_counter(used_no: str):
+    s = str(used_no or "").strip()
+    if s.isdigit():
+        nxt = max(_read_da_counter(), int(s) + 1)
+        _write_da_counter(nxt)
+
+
+def next_da_number() -> str:
+    nxt = _read_da_counter()
+    for rec in load_advices():
+        s = str(rec.get("da_no", "")).strip()
+        if s.isdigit() and int(s) >= DA_START_NO:
+            nxt = max(nxt, int(s) + 1)
+    return str(nxt)
+
+
 def save_advice(rec, old_no=None):
     with open(adv_path(rec["da_no"]), "w", encoding="utf-8") as f:
         json.dump(rec, f, ensure_ascii=False, indent=1)
     if old_no and old_no != rec["da_no"] and os.path.exists(adv_path(old_no)):
         os.remove(adv_path(old_no))
+    _bump_da_counter(rec["da_no"])
 
 
 def delete_advice(no):
