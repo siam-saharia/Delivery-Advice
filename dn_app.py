@@ -1326,6 +1326,13 @@ def details_form(key, h, rec=None):
         datetime.strptime(r["date"], "%Y-%m-%d").date() if r.get("date") else date.today(),
         key=f"{key}_dt",
     )
+    c5, c6 = st.columns(2)
+    mode = c5.selectbox(
+        "Mode of shipment",
+        MODES,
+        index=MODES.index(r["mode"]) if r.get("mode") in MODES else 0,
+        key=f"{key}_mode",
+    )
     destination = c6.text_input("Destination", r.get("destination", h["destination"]), key=f"{key}_dest")
     c3, c4 = st.columns(2)
     truck = c3.text_input("Truck #", r.get("truck", ""), key=f"{key}_truck")
@@ -1361,7 +1368,6 @@ def details_form(key, h, rec=None):
         terms=terms,
         order_no=h["order_no"],
     )
-
 
 def to_record(d, doc_id, lines, created=None):
     return dict(
