@@ -1321,7 +1321,10 @@ def details_form(key, h, rec=None):
         disabled=not user_is_admin,
     )
     da_no = da_val if user_is_admin else default_da
-    dt = c2.date_input(   # <-- keep this line and everything below unchanged!
+    dt = c2.date_input(
+        "Delivery date",
+        datetime.strptime(r["date"], "%Y-%m-%d").date() if r.get("date") else date.today(),
+        key=f"{key}_dt",
     )
     destination = c6.text_input("Destination", r.get("destination", h["destination"]), key=f"{key}_dest")
     c3, c4 = st.columns(2)
