@@ -1524,18 +1524,12 @@ PAGES = ALL_ADMIN_PAGES if is_admin else USER_PAGES
 
 page = st.sidebar.radio("Menu", PAGES)
 
+
 st.sidebar.divider()
-if is_admin:
-    if st.sidebar.button("🔄 Reboot App", use_container_width=True):
-        st.cache_data.clear()
-        for k in list(ss.keys()):
-            del ss[k]
-        st.rerun()
 if st.sidebar.button("🔒 Lock / Sign Out", use_container_width=True):
     for k in list(ss.keys()):
         del ss[k]
     st.rerun()
-
 st.title("🚚 Delivery Advice")
 
 if ss.get("page_prev") != page:
