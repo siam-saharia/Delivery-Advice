@@ -1577,7 +1577,7 @@ def to_record(d, doc_id, lines, created=None, source_id=None, prev_rec=None):
 # =====================================================================
 #  SCREENS
 # =====================================================================
-st.set_page_config(page_title="Delivery Advice", layout="wide")
+st.set_page_config(page_title="Delivery Advice • Dispatch Server", page_icon="🚚", layout="wide")
 
 auth_user = ss.get("auth_user")
 if not auth_user:
@@ -1586,9 +1586,362 @@ if not auth_user:
 
 is_admin = auth_user.get("role") == "admin"
 
+
+def _esc_html(val: str) -> str:
+    return (
+        str(val or "")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+
+
+def _apply_server_theme():
+    st.markdown(
+        """
+        <style>
+          @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap');
+
+          html, body, [data-testid="stAppViewContainer"] {
+            font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+            color: #E2E8F0;
+          }
+          [data-testid="stAppViewContainer"] {
+            background-color: #060913;
+            background-image:
+              radial-gradient(ellipse 60% 42% at 90% 0%, rgba(56, 189, 248, 0.13), transparent 62%),
+              radial-gradient(ellipse 50% 40% at 8% 98%, rgba(245, 158, 11, 0.10), transparent 60%),
+              radial-gradient(rgba(148, 163, 184, 0.11) 1px, transparent 1px);
+            background-size: 100% 100%, 100% 100%, 24px 24px;
+            background-attachment: fixed;
+          }
+          [data-testid="stHeader"] {
+            background: rgba(6, 9, 19, 0.65);
+            backdrop-filter: blur(12px);
+            border-bottom: 1px solid rgba(148, 163, 184, 0.08);
+          }
+          #MainMenu, footer, [data-testid="stDecoration"] { display: none !important; }
+
+          .block-container {
+            padding-top: 2.1rem !important;
+            padding-bottom: 3rem !important;
+            max-width: 1380px !important;
+          }
+
+          /* Sidebar Control Rail */
+          [data-testid="stSidebar"] {
+            background: linear-gradient(180deg, #0A101F 0%, #050811 100%) !important;
+            border-right: 1px solid rgba(148, 163, 184, 0.15) !important;
+          }
+          [data-testid="stSidebar"] [data-baseweb="radio"] > div:first-child {
+            display: none !important;
+          }
+          [data-testid="stSidebar"] div[role="radiogroup"] {
+            gap: 5px !important;
+          }
+          [data-testid="stSidebar"] div[role="radiogroup"] > label {
+            width: 100%;
+            padding: 10px 13px !important;
+            border-radius: 11px !important;
+            border: 1px solid transparent !important;
+            background: transparent !important;
+            transition: all 0.18s ease;
+            margin: 0 !important;
+          }
+          [data-testid="stSidebar"] div[role="radiogroup"] > label p {
+            font-size: 13.5px !important;
+            font-weight: 500 !important;
+            color: #94A3B8 !important;
+          }
+          [data-testid="stSidebar"] div[role="radiogroup"] > label:hover {
+            background: rgba(30, 41, 59, 0.62) !important;
+            border-color: rgba(148, 163, 184, 0.20) !important;
+            transform: translateX(2px);
+          }
+          [data-testid="stSidebar"] div[role="radiogroup"] > label:hover p {
+            color: #F8FAFC !important;
+          }
+          [data-testid="stSidebar"] div[role="radiogroup"] > label:has(input:checked) {
+            background: linear-gradient(90deg, rgba(245, 158, 11, 0.20) 0%, rgba(245, 158, 11, 0.04) 100%) !important;
+            border: 1px solid rgba(245, 158, 11, 0.42) !important;
+            border-left: 3.5px solid #F59E0B !important;
+            box-shadow: 0 4px 18px rgba(245, 158, 11, 0.12);
+          }
+          [data-testid="stSidebar"] div[role="radiogroup"] > label:has(input:checked) p {
+            color: #FDE68A !important;
+            font-weight: 600 !important;
+          }
+
+          /* Section Headings */
+          h1, h2, h3 {
+            color: #F8FAFC !important;
+            letter-spacing: -0.02em !important;
+          }
+          h2, h3 {
+            font-size: 1.22rem !important;
+            font-weight: 700 !important;
+            padding-bottom: 8px;
+            border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+            margin-bottom: 14px !important;
+          }
+
+          /* KPI Metric Cards */
+          [data-testid="stMetric"] {
+            background: linear-gradient(180deg, rgba(15, 23, 42, 0.90) 0%, rgba(10, 15, 30, 0.92) 100%);
+            border: 1px solid rgba(148, 163, 184, 0.18);
+            border-top: 2px solid rgba(56, 189, 248, 0.65);
+            border-radius: 14px;
+            padding: 14px 16px !important;
+            box-shadow: 0 10px 28px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+          }
+          [data-testid="stMetricLabel"] p {
+            font-size: 11.5px !important;
+            text-transform: uppercase;
+            letter-spacing: 0.06em;
+            color: #94A3B8 !important;
+            font-weight: 600 !important;
+          }
+          [data-testid="stMetricValue"] {
+            font-family: 'JetBrains Mono', monospace !important;
+            font-size: 1.55rem !important;
+            font-weight: 600 !important;
+            color: #F8FAFC !important;
+          }
+
+          /* Inputs, Dropdowns & Alerts */
+          [data-testid="stTextInput"] input,
+          [data-testid="stDateInput"] input,
+          [data-testid="stNumberInput"] input,
+          [data-baseweb="select"] > div {
+            background-color: rgba(11, 18, 34, 0.92) !important;
+            border: 1px solid rgba(148, 163, 184, 0.22) !important;
+            border-radius: 10px !important;
+            color: #F8FAFC !important;
+            transition: border-color 0.16s ease, box-shadow 0.16s ease;
+          }
+          [data-testid="stTextInput"] input:focus,
+          [data-testid="stDateInput"] input:focus,
+          [data-baseweb="select"] > div:focus-within {
+            border-color: #F59E0B !important;
+            box-shadow: 0 0 0 2.5px rgba(245, 158, 11, 0.24) !important;
+          }
+          [data-baseweb="popover"] ul {
+            background-color: #0F172A !important;
+            border: 1px solid rgba(148, 163, 184, 0.22) !important;
+            border-radius: 10px !important;
+          }
+          [data-testid="stTextInput"] label p,
+          [data-testid="stSelectbox"] label p,
+          [data-testid="stDateInput"] label p {
+            color: #CBD5E1 !important;
+            font-size: 12.5px !important;
+            font-weight: 600 !important;
+          }
+          [data-testid="stAlert"] {
+            border-radius: 12px !important;
+            border: 1px solid rgba(148, 163, 184, 0.20) !important;
+            backdrop-filter: blur(8px);
+          }
+
+          /* Buttons */
+          button[kind="primary"] {
+            background: linear-gradient(180deg, #FBBF24 0%, #D97706 100%) !important;
+            color: #090D16 !important;
+            font-weight: 700 !important;
+            border: none !important;
+            border-radius: 10px !important;
+            box-shadow: 0 6px 20px rgba(245, 158, 11, 0.28) !important;
+            transition: transform 0.14s ease, filter 0.14s ease;
+          }
+          button[kind="primary"]:hover {
+            filter: brightness(1.07);
+            transform: translateY(-1px);
+          }
+          button[kind="secondary"],
+          [data-testid="stDownloadButton"] button {
+            background: rgba(17, 26, 46, 0.95) !important;
+            color: #E2E8F0 !important;
+            border: 1px solid rgba(148, 163, 184, 0.28) !important;
+            border-radius: 10px !important;
+            font-weight: 600 !important;
+            transition: all 0.15s ease;
+          }
+          button[kind="secondary"]:hover,
+          [data-testid="stDownloadButton"] button:hover {
+            border-color: #F59E0B !important;
+            color: #FDE68A !important;
+            background: #17233B !important;
+          }
+
+          /* Data Tables, Expanders & File Dropzones */
+          [data-testid="stDataFrame"],
+          [data-testid="stDataEditor"] {
+            background: #0A1120;
+            border: 1px solid rgba(148, 163, 184, 0.22) !important;
+            border-radius: 14px !important;
+            overflow: hidden;
+            box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
+          }
+          [data-testid="stExpander"] {
+            background: rgba(15, 23, 42, 0.72) !important;
+            border: 1px solid rgba(148, 163, 184, 0.18) !important;
+            border-radius: 13px !important;
+          }
+          [data-testid="stFileUploaderDropzone"] {
+            background: rgba(11, 18, 34, 0.85) !important;
+            border: 1.5px dashed rgba(56, 189, 248, 0.40) !important;
+            border-radius: 14px !important;
+          }
+
+          /* Segmented Tabs */
+          [data-baseweb="tab-list"] {
+            gap: 6px;
+            background: rgba(15, 23, 42, 0.90);
+            padding: 6px;
+            border-radius: 13px;
+            border: 1px solid rgba(148, 163, 184, 0.18);
+          }
+          [data-baseweb="tab"] {
+            border-radius: 9px !important;
+            padding: 8px 16px !important;
+            color: #94A3B8 !important;
+            font-weight: 600 !important;
+          }
+          [data-baseweb="tab"][aria-selected="true"] {
+            background: rgba(245, 158, 11, 0.18) !important;
+            color: #FBBF24 !important;
+          }
+          [data-baseweb="tab-highlight"] { display: none !important; }
+
+          [data-testid="stProgress"] > div > div > div > div {
+            background: linear-gradient(90deg, #F59E0B 0%, #38BDF8 100%) !important;
+          }
+
+          /* Command Header Card */
+          .srv-topbar {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 16px;
+            padding: 18px 22px;
+            margin-bottom: 20px;
+            border-radius: 16px;
+            background: linear-gradient(135deg, rgba(15, 23, 42, 0.96) 0%, rgba(10, 16, 31, 0.95) 100%);
+            border: 1px solid rgba(148, 163, 184, 0.22);
+            box-shadow: 0 16px 38px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+          }
+          .srv-kicker {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 11px;
+            font-weight: 600;
+            letter-spacing: 0.08em;
+            color: #38BDF8;
+            text-transform: uppercase;
+            margin-bottom: 5px;
+          }
+          .srv-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 999px;
+            background: #22C55E;
+            box-shadow: 0 0 8px rgba(34, 197, 94, 0.8);
+            display: inline-block;
+          }
+          .srv-title {
+            font-size: 24px;
+            font-weight: 700;
+            color: #F8FAFC;
+            letter-spacing: -0.025em;
+            line-height: 1.2;
+          }
+          .srv-stats {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 10px;
+            align-items: center;
+          }
+          .srv-chip {
+            background: rgba(6, 9, 19, 0.78);
+            border: 1px solid rgba(148, 163, 184, 0.20);
+            border-radius: 11px;
+            padding: 8px 14px;
+            text-align: right;
+            min-width: 92px;
+          }
+          .srv-chip-lbl {
+            font-size: 10px;
+            text-transform: uppercase;
+            letter-spacing: 0.06em;
+            color: #64748B;
+            font-weight: 600;
+          }
+          .srv-chip-val {
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 14px;
+            font-weight: 600;
+            color: #F8FAFC;
+            margin-top: 2px;
+          }
+          .srv-user-card {
+            background: rgba(15, 23, 42, 0.88);
+            border: 1px solid rgba(148, 163, 184, 0.20);
+            border-radius: 12px;
+            padding: 11px 13px;
+            margin-bottom: 14px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+          }
+          .srv-badge-admin {
+            font-size: 10px;
+            font-weight: 700;
+            letter-spacing: 0.06em;
+            padding: 3px 8px;
+            border-radius: 6px;
+            background: rgba(245, 158, 11, 0.18);
+            color: #FBBF24;
+            border: 1px solid rgba(245, 158, 11, 0.35);
+          }
+          .srv-badge-user {
+            font-size: 10px;
+            font-weight: 700;
+            letter-spacing: 0.06em;
+            padding: 3px 8px;
+            border-radius: 6px;
+            background: rgba(56, 189, 248, 0.16);
+            color: #38BDF8;
+            border: 1px solid rgba(56, 189, 248, 0.35);
+          }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+_apply_server_theme()
+
 st.sidebar.markdown(_render_dispatch_logo_html(), unsafe_allow_html=True)
-st.sidebar.caption(
-    f"Signed in as **{auth_user['name']}** ({'Admin' if is_admin else 'User'})"
+_role_badge = (
+    "<span class='srv-badge-admin'>ADMIN</span>"
+    if is_admin
+    else "<span class='srv-badge-user'>USER</span>"
+)
+st.sidebar.markdown(
+    f"""
+    <div class="srv-user-card">
+      <div>
+        <div style="font-size:10px;color:#64748B;text-transform:uppercase;letter-spacing:0.06em;">Operator</div>
+        <div style="font-size:14px;font-weight:700;color:#F8FAFC;">{_esc_html(auth_user['name'])}</div>
+      </div>
+      {_role_badge}
+    </div>
+    """,
+    unsafe_allow_html=True,
 )
 
 ALL_ADMIN_PAGES = [
@@ -1607,15 +1960,43 @@ USER_PAGES = [
 ]
 PAGES = ALL_ADMIN_PAGES if is_admin else USER_PAGES
 
-page = st.sidebar.radio("Menu", PAGES)
-
+page = st.sidebar.radio("Navigation", PAGES, label_visibility="collapsed")
 
 st.sidebar.divider()
 if st.sidebar.button("🔒 Lock / Sign Out", use_container_width=True):
     for k in list(ss.keys()):
         del ss[k]
     st.rerun()
-st.title("🚚 Delivery Advice")
+
+_ord_cnt = sum(1 for f in os.listdir(ORDERS_DIR) if f.startswith("ORD_") and f.endswith(".json"))
+_da_cnt = sum(1 for f in os.listdir(ADVICES_DIR) if f.startswith("DA_") and f.endswith(".json"))
+_page_title = re.sub(r"^\d+\.\s*", "", page)
+
+st.markdown(
+    f"""
+    <div class="srv-topbar">
+      <div>
+        <div class="srv-kicker"><span class="srv-dot"></span> IKK GLASS • DISPATCH &amp; ORDER LEDGER</div>
+        <div class="srv-title">{_esc_html(_page_title)}</div>
+      </div>
+      <div class="srv-stats">
+        <div class="srv-chip">
+          <div class="srv-chip-lbl">Orders Stored</div>
+          <div class="srv-chip-val">{_ord_cnt}</div>
+        </div>
+        <div class="srv-chip">
+          <div class="srv-chip-lbl">Saved Advices</div>
+          <div class="srv-chip-val">{_da_cnt}</div>
+        </div>
+        <div class="srv-chip">
+          <div class="srv-chip-lbl">Signed In</div>
+          <div class="srv-chip-val">{_esc_html(auth_user['name'])}</div>
+        </div>
+      </div>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 
 if ss.get("page_prev") != page:
     flow_reset()
@@ -1624,7 +2005,6 @@ if ss.get("flash"):
     st.success(ss.pop("flash"))
 if ss.get("flash_err"):
     st.error(ss.pop("flash_err"))
-
 
 # ---------------------------------------------------------------- 1 & 2: make a delivery advice
 def page_make(db):
