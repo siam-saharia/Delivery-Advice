@@ -358,11 +358,18 @@ FOOTER_RE = re.compile(
 )
 
 
+ITEM_NOREF_RE = re.compile(r"^(\d{1,4})\s+(\d{2,5}\s*[xX×]\s*\d{2,5}.*)$")
+
+
 def parse_item_line(line):
     m = ITEM_START_RE.match(line)
-    if not m:
-        return None
-    rest = m.group(2)
+    if m:
+        rest = m.group(2)
+    else:
+        m = ITEM_NOREF_RE.match(line)  # item line with no "ref:" text
+        if not m:
+            return None
+        rest = m.group(2)
     d = DIM_RE.search(rest)
     if not d:
         return None
@@ -377,7 +384,6 @@ def parse_item_line(line):
         height=int(d.group(2)),
         order_qty=qty,
     )
-
 
 def customer_by_position(page):
     try:
@@ -531,6 +537,8 @@ def parse_order_pdf(blob: bytes):
             continue
         it = parse_item_line(l)
         if it:
+            if not it["ref"] and items:
+                it["ref"] = items[-1]["ref"]
             it["description"] = "\n".join(desc_lines) or last_desc
             if desc_lines:
                 last_desc = it["description"]
