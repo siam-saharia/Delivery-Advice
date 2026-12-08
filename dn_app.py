@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import secrets
 import zipfile
 from datetime import date, datetime, timedelta
 
@@ -68,6 +69,7 @@ AUTH_FILE = os.path.join(HERE, "auth_config.json")
 DA_COUNTER_FILE = os.path.join(HERE, "da_counter.json")
 DA_START_NO = 20000644
 os.makedirs(ORDERS_DIR, exist_ok=True)
+os.makedirs(ADVICES_DIR, exist_ok=True)
 TRASH_DIR = os.path.join(HERE, "trash")
 TRASH_DAYS = 30
 os.makedirs(TRASH_DIR, exist_ok=True)
@@ -2302,6 +2304,155 @@ def page_users():
 
 # =====================================================================
 #  ROUTER (server-enforced role guard)
+# ---------------------------------------------------------------- recycle bin
+def _trash_put(kind, label, files, extra=None):
+    stamp = datetime.now().strftime("%Y%m%d%H%M%S%f")
+    folder = os.path.join(TRASH_DIR, f"{kind}_{stamp}")
+    os.makedirs(folder, exist_ok=True)
+    moved = []
+    for path, target in files:
+        if os.path.exists(path):
+            shutil.move(path, os.path.join(folder, os.path.basename(path)))
+            moved.append({"name": os.path.basename(path), "target": target})
+    meta = {
+        "kind": kind,
+        "label": label,
+        "deleted_at": datetime.now().isoformat(timespec="seconds"),
+        "deleted_by": ss.get("auth_user", {}).get("name", ""),
+        "files": moved,
+        "extra": extra or {},
+    }
+    with open(os.path.join(folder, "meta.json"), "w", encoding="utf-8") as fh:
+        json.dump(meta, fh, ensure_ascii=False, indent=1)
+
+
+def delete_source_from_order(order_no: str, source_id: str):
+    full = get_full_merged_doc(order_no)
+    if not full:
+        return
+    src = next((s for s in full.get("sources", []) if s.get("source_id") == source_id), None)
+    remaining = [s for s in full.get("sources", []) if s.get("source_id") != source_id]
+    if src:
+        tag = src.get("dn_no") or src.get("partial_no") or source_id
+        _trash_put(
+            "source",
+            f"Delivery Note {tag} of Order {order_no}",
+            [(os.path.join(ORDERS_DIR, f"{source_id}.pdf"), "orders")],
+            extra={"order_no": order_no, "source": src},
+        )
+    ord_path = os.path.join(ORDERS_DIR, f"ORD_{order_no}.json")
+    if not remaining:
+        if os.path.exists(ord_path):
+            os.remove(ord_path)
+        return
+    merged = _merge_sources(order_no, remaining)
+    with open(ord_path, "w", encoding="utf-8") as fh:
+        json.dump(merged, fh, ensure_ascii=False, indent=1)
+
+
+def delete_doc(doc_id):
+    order_no = doc_id.replace("ORD_", "", 1)
+    full = get_full_merged_doc(order_no)
+    files = []
+    label = f"Order {order_no}"
+    if full:
+        cust = full.get("header", {}).get("customer", "")
+        if cust:
+            label += f" | {cust}"
+        for s in full.get("sources", []):
+            files.append((os.path.join(ORDERS_DIR, f"{s['source_id']}.pdf"), "orders"))
+    files.append((os.path.join(ORDERS_DIR, f"{doc_id}.json"), "orders"))
+    _trash_put("order", label, files)
+
+
+# ---------------------------------------------------------------- 7: recently deleted (Admin Only)
+def purge_trash():
+    cutoff = datetime.now() - timedelta(days=TRASH_DAYS)
+    for name in os.listdir(TRASH_DIR):
+        folder = os.path.join(TRASH_DIR, name)
+        try:
+            with open(os.path.join(folder, "meta.json"), encoding="utf-8") as fh:
+                when = datetime.fromisoformat(json.load(fh)["deleted_at"])
+        except Exception:
+            continue
+        if when < cutoff:
+            shutil.rmtree(folder, ignore_errors=True)
+
+
+def load_trash():
+    out = []
+    for name in os.listdir(TRASH_DIR):
+        try:
+            with open(os.path.join(TRASH_DIR, name, "meta.json"), encoding="utf-8") as fh:
+                m = json.load(fh)
+            age = (datetime.now() - datetime.fromisoformat(m["deleted_at"])).days
+            m["folder"] = name
+            m["days_left"] = max(0, TRASH_DAYS - age)
+            out.append(m)
+        except Exception:
+            pass
+    return sorted(out, key=lambda m: m["deleted_at"], reverse=True)
+
+
+def restore_trash(folder_name):
+    folder = os.path.join(TRASH_DIR, folder_name)
+    try:
+        with open(os.path.join(folder, "meta.json"), encoding="utf-8") as fh:
+            m = json.load(fh)
+    except Exception:
+        return False, "This item could not be read."
+    if m["kind"] == "source":
+        order_no = m["extra"]["order_no"]
+        src = m["extra"]["source"]
+        full = get_full_merged_doc(order_no)
+        sources = [
+            s for s in (full or {}).get("sources", []) if s.get("source_id") != src["source_id"]
+        ]
+        sources.append(src)
+        merged = _merge_sources(order_no, sources)
+        with open(os.path.join(ORDERS_DIR, f"ORD_{order_no}.json"), "w", encoding="utf-8") as fh:
+            json.dump(merged, fh, ensure_ascii=False, indent=1)
+        for f in m["files"]:
+            shutil.move(os.path.join(folder, f["name"]), os.path.join(ORDERS_DIR, f["name"]))
+    else:
+        for f in m["files"]:
+            tdir = ORDERS_DIR if f["target"] == "orders" else ADVICES_DIR
+            if os.path.exists(os.path.join(tdir, f["name"])):
+                return False, (
+                    f"Cannot restore: {f['name']} already exists now. "
+                    "Delete the new one first, then restore."
+                )
+        for f in m["files"]:
+            tdir = ORDERS_DIR if f["target"] == "orders" else ADVICES_DIR
+            shutil.move(os.path.join(folder, f["name"]), os.path.join(tdir, f["name"]))
+    shutil.rmtree(folder, ignore_errors=True)
+    return True, f"Restored: {m['label']}"
+
+
+def page_trash():
+    st.subheader("Recently Deleted")
+    st.caption(f"Deleted items are kept {TRASH_DAYS} days, then removed forever.")
+    purge_trash()
+    items = load_trash()
+    if not items:
+        st.info("Nothing deleted recently.")
+        return
+    kind_txt = {"order": "Order", "source": "Delivery Note", "advice": "Delivery Advice"}
+    for m in items:
+        c1, c2, c3 = st.columns([5, 1.6, 1.8])
+        c1.markdown(
+            f"**{m['label']}**  \n"
+            f"{kind_txt.get(m['kind'], m['kind'])} | deleted {m['deleted_at'].replace('T', ' ')} "
+            f"by {m.get('deleted_by') or '-'} | **{m['days_left']} days left**"
+        )
+        if c2.button("↩ Restore", key=f"tr_rs_{m['folder']}"):
+            ok, msg = restore_trash(m["folder"])
+            ss["flash" if ok else "flash_err"] = msg
+            st.rerun()
+        if c3.button("❌ Delete forever", key=f"tr_del_{m['folder']}"):
+            shutil.rmtree(os.path.join(TRASH_DIR, m["folder"]), ignore_errors=True)
+            ss.flash = f"{m['label']} permanently deleted."
+            st.rerun()
 # =====================================================================
 if page == "1. Make Delivery Advice (from database)":
     page_make(True)
