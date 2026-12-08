@@ -1985,26 +1985,32 @@ def page_database():
         st.dataframe(idf.drop(columns="_doc"), hide_index=True, use_container_width=True)
 
     with st.expander("🗑 Remove a merged Delivery Note source or delete an entire order"):
-        victim = st.selectbox("Order", list(labels), format_func=lambda k: labels[k], key="del_doc")
-        ord_no = victim.replace("ORD_", "", 1)
-        full = get_full_merged_doc(ord_no)
-        if full and len(full.get("sources", [])) > 1:
-            src_opts = {
-                s["source_id"]: f"{s['doc_type']} | DN {s.get('dn_no') or '-'} | Partial {s.get('partial_no') or '-'}"
-                for s in full["sources"]
-            }
-            src_pick = st.selectbox("Remove only one Delivery Note source", list(src_opts), format_func=lambda k: src_opts[k])
-            if st.button("Remove selected source"):
-                delete_source_from_order(ord_no, src_pick)
-                ss.flash = f"Removed {src_pick} from Order {ord_no}."
+        if not labels:
+            st.info("No order available to remove (already deleted, or your search shows none).")
+        else:
+            victim = st.selectbox("Order", list(labels), format_func=lambda k: labels[k], key="del_doc")
+            ord_no = victim.replace("ORD_", "", 1)
+            full = get_full_merged_doc(ord_no)
+            if full and len(full.get("sources", [])) > 1:
+                src_opts = {
+                    s["source_id"]: f"{s['doc_type']} | DN {s.get('dn_no') or '-'} | Partial {s.get('partial_no') or '-'}"
+                    for s in full["sources"]
+                }
+                src_pick = st.selectbox(
+                    "Remove only one Delivery Note source",
+                    list(src_opts),
+                    format_func=lambda k: src_opts[k],
+                )
+                if st.button("Remove selected source"):
+                    delete_source_from_order(ord_no, src_pick)
+                    ss.flash = f"Removed {src_pick} from Order {ord_no}."
+                    st.rerun()
+                st.divider()
+            st.caption("Delivery advices already saved for it stay in **4. Saved Delivery Advices**.")
+            if st.checkbox("Yes, delete entire order", key="del_ord_yes") and st.button("Delete order"):
+                delete_doc(victim)
+                ss.flash = "Order deleted."
                 st.rerun()
-            st.divider()
-        st.caption("Delivery advices already saved for it stay in **4. Saved Delivery Advices**.")
-        if st.checkbox("Yes, delete entire order", key="del_ord_yes") and st.button("Delete order"):
-            delete_doc(victim)
-            ss.flash = "Order deleted."
-            st.rerun()
-
 
 # ---------------------------------------------------------------- 4: saved delivery advices
 def page_advices():
