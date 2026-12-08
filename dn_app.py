@@ -1188,7 +1188,28 @@ def _source_remaining_map(order_no: str, sources: list, exclude=None):
                     rem[sid][ino] -= q_left
                     break
     return active_sources, rem
-
+    
+def order_sqm_kg(order_no, its, dm):
+    """Returns (total_sqm, available_sqm, available_kg) for one merged order."""
+    tot_sqm = sum(i["width"] * i["height"] / 1_000_000 * i["order_qty"] for i in its)
+    avail_sqm = sum(
+        i["width"] * i["height"] / 1_000_000
+        * max(0, i["order_qty"] - dm.get((order_no, i["item_no"]), {}).get("qty", 0))
+        for i in its
+    )
+    avail_kg = 0.0
+    full = get_full_merged_doc(order_no)
+    if full:
+        active, rem_map = _source_remaining_map(order_no, full.get("sources", []))
+        for s in active:
+            items_s = s.get("items", [])
+            tot_qty = sum(int(it.get("order_qty", 0)) for it in items_s)
+            s_rem = rem_map.get(s["source_id"], {})
+            rem_qty = sum(max(0, s_rem.get(int(it["item_no"]), 0)) for it in items_s)
+            kg = _source_weight_kg(s)
+            if kg > 0 and tot_qty > 0:
+                avail_kg += kg * (rem_qty / tot_qty)
+    return tot_sqm, avail_sqm, avail_kg
 
 def _source_header_items(order_no: str, src: dict):
     hdr = {
@@ -1931,6 +1952,7 @@ def page_database():
             max(0, i["order_qty"] - dm.get((r["order_no"], i["item_no"]), {}).get("qty", 0))
             for i in its
         )
+        tot_sqm, avail_sqm, avail_kg = order_sqm_kg(r["order_no"], its, dm)
         summary.append(
             {
                 "Order (120...)": r["order_no"],
@@ -1944,6 +1966,9 @@ def page_database():
                 "Ordered": ordered,
                 "Delivered": deliv,
                 "Available": avail,
+                "Total SQM": round(tot_sqm, 2),
+                "Available SQM": round(avail_sqm, 2),
+                "Available KG": round(avail_kg),
             }
         )
         for i in its:
@@ -1973,6 +1998,12 @@ def page_database():
         t1.metric("Total ordered", int(sdf["Ordered"].sum()))
         t2.metric("In delivery advices", int(sdf["Delivered"].sum()))
         t3.metric("Available now", int(sdf["Available"].sum()))
+        s1, s2, s3 = st.columns(3)
+        s1.metric("Total SQM", f"{sdf['Total SQM'].sum():.2f}")
+        s2.metric("Available SQM", f"{sdf['Available SQM'].sum():.2f}")
+        s3.metric("Available KG", f"{int(sdf['Available KG'].sum()):,}")
+
+    
 
     st.markdown("**Items**")
     labels = {r["doc_id"]: f"{r['order_no']} | DNs: {r['dn_no'] or '-'} | {r['customer']}" for r in docs}
