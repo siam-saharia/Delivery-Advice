@@ -355,6 +355,7 @@ def render_login_gate():
 #  1. READ THE ORDER CONFIRMATION / DELIVERY NOTE PDF
 # =====================================================================
 ITEM_START_RE = re.compile(r"^(\d{1,4})\s+ref:\s*(.*)$", re.I)
+ITEM_NOREF_RE = re.compile(r"^(\d{1,4})\s+(\d{2,5}\s*[xX×]\s*\d{2,5}.*)$")
 DIM_RE = re.compile(r"(\d{2,5})\s*[xX×]\s*(\d{2,5})")
 FOOTER_RE = re.compile(
     r"^(total\b|delivery terms|despatch|dispatch|customer approval|factory manager|page\b)",
@@ -362,15 +363,12 @@ FOOTER_RE = re.compile(
 )
 
 
-ITEM_NOREF_RE = re.compile(r"^(\d{1,4})\s+(\d{2,5}\s*[xX×]\s*\d{2,5}.*)$")
-
-
 def parse_item_line(line):
     m = ITEM_START_RE.match(line)
     if m:
         rest = m.group(2)
     else:
-        m = ITEM_NOREF_RE.match(line)  # item line with no "ref:" text
+        m = ITEM_NOREF_RE.match(line)
         if not m:
             return None
         rest = m.group(2)
@@ -388,6 +386,7 @@ def parse_item_line(line):
         height=int(d.group(2)),
         order_qty=qty,
     )
+
 
 def customer_by_position(page):
     try:
@@ -528,6 +527,7 @@ def parse_order_pdf(blob: bytes):
     start = next((i for i, l in enumerate(lines) if HEAD_RE.match(l)), None)
     started = start is not None
     items, desc_lines, last_desc, last_was_item = [], [], "", False
+    pending_item_no = ""
     for i, l in enumerate(lines):
         if start is not None:
             if i <= start:
@@ -537,10 +537,14 @@ def parse_order_pdf(blob: bytes):
                 started = True
             continue
         if HEAD_RE.match(l):
-            desc_lines, last_was_item = [], False
+            desc_lines, last_was_item, pending_item_no = [], False, ""
             continue
         it = parse_item_line(l)
+        if not it and pending_item_no and DIM_RE.match(l):
+            it = parse_item_line(f"{pending_item_no} {l}")
+            pending_item_no = ""
         if it:
+            pending_item_no = ""
             if not it["ref"] and items:
                 it["ref"] = items[-1]["ref"]
             it["description"] = "\n".join(desc_lines) or last_desc
@@ -548,6 +552,9 @@ def parse_order_pdf(blob: bytes):
                 last_desc = it["description"]
             items.append(it)
             last_was_item = True
+            continue
+        if re.fullmatch(r"\d{1,4}(?:\s+ref:)?", l, re.I):
+            pending_item_no = l
             continue
         if (
             l.upper().startswith("NOTES")
@@ -559,6 +566,7 @@ def parse_order_pdf(blob: bytes):
             or re.fullmatch(r"[\d.]+", l)
         ):
             continue
+        pending_item_no = ""
         if last_was_item:
             desc_lines, last_was_item = [], False
         if l.upper().startswith(("DOWSIL", "SEALANT")):
@@ -583,6 +591,10 @@ class NumberedCanvas(rl_canvas.Canvas):
         n = len(self._saved)
         for st_ in self._saved:
             self.__dict__.update(st_)
+            by_txt = getattr(self, "_prepared_by", "")
+            if by_txt:
+                self.setFont("Helvetica", 7.5)
+                self.drawString(LM, 98, f"Delivery Advice by: {by_txt}")
             self.setFont("Helvetica", 8)
             self.drawCentredString(PW / 2, 98, f"Page {self._pageNumber} of {n}")
             super().showPage()
@@ -595,6 +607,7 @@ def _box(c, x, y_top, w, h, lw=0.8):
 
 
 def draw_header(c, doc, d):
+    c._prepared_by = d.get("by_text", "")
     x0, x1 = LM, PW - RM
     if os.path.exists(HEADER_IMG):
         c.drawImage(HEADER_IMG, x0, PH - 22 - 96.8, width=TABLE_W, height=96.8)
@@ -957,8 +970,57 @@ def _migrate_legacy_orders():
                 pass
 
 
+def _sync_missing_pdf_items():
+    if ss.get("_synced_pdf_items"):
+        return
+    for f in sorted(os.listdir(ORDERS_DIR)):
+        if not (f.startswith("ORD_") and f.endswith(".json")):
+            continue
+        ord_path = os.path.join(ORDERS_DIR, f)
+        try:
+            with open(ord_path, "r", encoding="utf-8") as fh:
+                d = json.load(fh)
+            if d.get("manual_override"):
+                continue
+            order_no = d.get("header", {}).get("order_no") or f.replace("ORD_", "").replace(".json", "")
+            sources = d.get("sources") or []
+            changed = False
+            for src in sources:
+                pdf_path = os.path.join(ORDERS_DIR, f"{src.get('source_id', '')}.pdf")
+                if not os.path.exists(pdf_path):
+                    continue
+                with open(pdf_path, "rb") as pf:
+                    _, parsed = parse_order_pdf(pf.read())
+                by_no = {int(it["item_no"]): it for it in src.get("items", [])}
+                for pit in parsed:
+                    ino = int(pit["item_no"])
+                    if ino not in by_no:
+                        by_no[ino] = {
+                            "item_no": ino,
+                            "ref": str(pit.get("ref", "")),
+                            "width": int(pit["width"]),
+                            "height": int(pit["height"]),
+                            "order_qty": int(pit.get("order_qty", 0)),
+                            "description": str(pit.get("description", "")),
+                        }
+                        changed = True
+                    elif not by_no[ino].get("ref") and pit.get("ref"):
+                        by_no[ino]["ref"] = str(pit["ref"])
+                        changed = True
+                if changed:
+                    src["items"] = [by_no[k] for k in sorted(by_no)]
+            if changed:
+                merged = _merge_sources(order_no, sources)
+                with open(ord_path, "w", encoding="utf-8") as fh:
+                    json.dump(merged, fh, ensure_ascii=False, indent=1)
+        except Exception:
+            pass
+    ss["_synced_pdf_items"] = True
+
+
 def load_index():
     _migrate_legacy_orders()
+    _sync_missing_pdf_items()
     rows = []
     for f in sorted(os.listdir(ORDERS_DIR)):
         if f.startswith("ORD_") and f.endswith(".json"):
@@ -1024,38 +1086,7 @@ def find_docs(number):
         ):
             hits.append(r)
     return hits
-
-
-# def delete_source_from_order(order_no: str, source_id: str):
-#     full = get_full_merged_doc(order_no)
-#     if not full:
-#         return
-#     remaining = [s for s in full.get("sources", []) if s.get("source_id") != source_id]
-#     pdf_path = os.path.join(ORDERS_DIR, f"{source_id}.pdf")
-#     if os.path.exists(pdf_path):
-#         os.remove(pdf_path)
-#     ord_path = os.path.join(ORDERS_DIR, f"ORD_{order_no}.json")
-#     if not remaining:
-#         if os.path.exists(ord_path):
-#             os.remove(ord_path)
-#         return
-#     merged = _merge_sources(order_no, remaining)
-#     with open(ord_path, "w", encoding="utf-8") as fh:
-#         json.dump(merged, fh, ensure_ascii=False, indent=1)
-
-
-# def delete_doc(doc_id):
-#     order_no = doc_id.replace("ORD_", "", 1)
-#     full = get_full_merged_doc(order_no)
-#     if full:
-#         for s in full.get("sources", []):
-#             p = os.path.join(ORDERS_DIR, f"{s['source_id']}.pdf")
-#             if os.path.exists(p):
-#                 os.remove(p)
-#     ord_path = os.path.join(ORDERS_DIR, f"{doc_id}.json")
-#     if os.path.exists(ord_path):
-#         os.remove(ord_path)
-# # ---------------------------------------------------------------- delivery advices
+# ---------------------------------------------------------------- delivery advices
 def adv_path(no):
     return os.path.join(ADVICES_DIR, f"DA_{no}.json")
 
@@ -1188,7 +1219,8 @@ def _source_remaining_map(order_no: str, sources: list, exclude=None):
                     rem[sid][ino] -= q_left
                     break
     return active_sources, rem
-    
+
+
 def order_sqm_kg(order_no, its, dm):
     """Returns (total_sqm, available_sqm, available_kg) for one merged order."""
     tot_sqm = sum(i["width"] * i["height"] / 1_000_000 * i["order_qty"] for i in its)
@@ -1210,6 +1242,7 @@ def order_sqm_kg(order_no, its, dm):
             if kg > 0 and tot_qty > 0:
                 avail_kg += kg * (rem_qty / tot_qty)
     return tot_sqm, avail_sqm, avail_kg
+
 
 def _source_header_items(order_no: str, src: dict):
     hdr = {
@@ -1276,7 +1309,17 @@ def snapshot(items, pairs):
     ]
 
 
-def advice_pdf(d, lines):
+def _advice_by_text(rec) -> str:
+    if not rec:
+        return ss.get("auth_user", {}).get("name", "")
+    creator = (rec.get("created_by") or "").strip()
+    editor = (rec.get("updated_by") or "").strip()
+    if creator and editor and creator != editor:
+        return f"{creator} (Edited by {editor})"
+    return editor or creator
+
+
+def advice_pdf(d, lines, by_text=""):
     rows = [
         dict(
             item_no=l["item_no"],
@@ -1301,6 +1344,7 @@ def advice_pdf(d, lines):
         truck=d["truck"],
         driver=d["driver"],
         signature=d.get("signature", ""),
+        by_text=by_text,
     )
     return build_dn_pdf(dd, rows)
 
@@ -1502,8 +1546,10 @@ def details_form(key, h, rec=None):
     )
 
 
-def to_record(d, doc_id, lines, created=None, source_id=None):
-    return dict(
+def to_record(d, doc_id, lines, created=None, source_id=None, prev_rec=None):
+    cur_user = ss.get("auth_user", {}).get("name", "")
+    creator = ((prev_rec or {}).get("created_by") or "").strip() or cur_user
+    rec = dict(
         da_no=d["da_no"],
         date=d["date"].strftime("%Y-%m-%d"),
         mode=d["mode"],
@@ -1520,8 +1566,12 @@ def to_record(d, doc_id, lines, created=None, source_id=None):
         source_id=source_id or "",
         lines=lines,
         created=created or datetime.now().isoformat(timespec="seconds"),
-        created_by=ss.get("auth_user", {}).get("name", ""),
+        created_by=creator,
     )
+    if prev_rec is not None:
+        rec["updated_by"] = cur_user
+        rec["updated_at"] = datetime.now().isoformat(timespec="seconds")
+    return rec
 
 
 # =====================================================================
@@ -1739,6 +1789,7 @@ def page_make(db):
     lines = snapshot(items, ss.flow_pairs)
     st.metric("Total pieces", sum(l["qty"] for l in lines))
     saved_no = ss.get("flow_saved")
+    by_txt = ss.get("auth_user", {}).get("name", "")
     b1, b2 = st.columns(2)
     if b1.button("⬅ Back"):
         ss.flow_step = 2
@@ -1756,14 +1807,16 @@ def page_make(db):
             type="primary",
             disabled=bad or taken,
         ):
-            save_advice(to_record(d, doc_id, lines, source_id=ss.get("flow_source_id")))
+            rec = to_record(d, doc_id, lines, source_id=ss.get("flow_source_id"))
+            save_advice(rec)
             ss.flow_saved = da
+            ss.flow_saved_by = _advice_by_text(rec)
             st.rerun()
         if saved_no == da and not bad:
             st.success(f"Saved as {da}. The quantities were taken out of the database.")
             st.download_button(
                 "📥 Download Delivery Advice PDF",
-                advice_pdf(d, lines),
+                advice_pdf(d, lines, by_text=ss.get("flow_saved_by") or by_txt),
                 file_name=f"DELIVERY_ADVICE_{da}_{h['order_no']}.pdf",
                 mime="application/pdf",
                 type="primary",
@@ -1774,7 +1827,7 @@ def page_make(db):
     else:
         b2.download_button(
             "📥 Download Delivery Advice PDF",
-            advice_pdf(d, lines),
+            advice_pdf(d, lines, by_text=by_txt),
             file_name=f"DELIVERY_ADVICE_{d['da_no'] or 'NEW'}_{h['order_no']}.pdf",
             mime="application/pdf",
             type="primary",
@@ -1920,8 +1973,6 @@ def upload_ui():
             ss.flash_err = "Skipped: " + "; ".join(errors)
         if saved_count or errors:
             st.rerun()
-
-
 def page_database():
     st.subheader("Orders Database")
     idx = load_index()
@@ -1930,20 +1981,33 @@ def page_database():
     if not idx:
         st.info("The database is empty. Upload your first order above.")
         return
+
     dm = delivered_map()
-    q = st.text_input("🔍 Search (order, PI, delivery note, partial, customer, project)").strip().lower()
+    f1, f2 = st.columns([3, 1.5])
+    q = f1.text_input(
+        "🔍 Search",
+        placeholder="Order no. / PI / Delivery Note / Partial / Customer / Project",
+    ).strip().lower()
+    status_filter = f2.selectbox(
+        "Status",
+        ["All Orders", "Pending (Available > 0)", "Completed (0 left)"],
+    )
+
     docs = [
         r
         for r in idx
         if not q
-        or q
-        in " ".join(
-            str(r.get(k, ""))
-            for k in ("order_no", "pi_no", "dn_no", "partial_no", "customer", "project")
-        ).lower()
+        or all(
+            w
+            in " ".join(
+                str(r.get(k, ""))
+                for k in ("order_no", "pi_no", "dn_no", "partial_no", "customer", "project")
+            ).lower()
+            for w in q.split()
+        )
     ]
 
-    summary, item_rows = [], []
+    summary, item_rows, filtered_docs = [], [], []
     for r in docs:
         h, its = get_doc(r)
         ordered = sum(i["order_qty"] for i in its)
@@ -1952,16 +2016,25 @@ def page_database():
             max(0, i["order_qty"] - dm.get((r["order_no"], i["item_no"]), {}).get("qty", 0))
             for i in its
         )
+        if status_filter == "Pending (Available > 0)" and avail <= 0:
+            continue
+        if status_filter == "Completed (0 left)" and avail > 0:
+            continue
+
+        filtered_docs.append(r)
         tot_sqm, avail_sqm, avail_kg = order_sqm_kg(r["order_no"], its, dm)
+        pct = round((deliv / ordered * 100), 1) if ordered > 0 else 0.0
+        status_txt = "✅ Completed" if (ordered > 0 and avail == 0) else "🟡 Pending"
         summary.append(
             {
                 "Order (120...)": r["order_no"],
-                "Sources": r.get("n_sources", 1),
+                "Status": status_txt,
+                "Done %": pct,
+                "Customer": r["customer"],
+                "Project": r["project"],
                 "Delivery Notes": r["dn_no"],
                 "Partial Nrs": r.get("partial_no", ""),
                 "PI": r["pi_no"],
-                "Customer": r["customer"],
-                "Project": r["project"],
                 "Items": len(its),
                 "Ordered": ordered,
                 "Delivered": deliv,
@@ -1969,6 +2042,7 @@ def page_database():
                 "Total SQM": round(tot_sqm, 2),
                 "Available SQM": round(avail_sqm, 2),
                 "Available KG": round(avail_kg),
+                "Sources": r.get("n_sources", 1),
             }
         )
         for i in its:
@@ -1990,42 +2064,70 @@ def page_database():
                     "_doc": r["doc_id"],
                 }
             )
-    st.markdown("**All orders (merged by Original Order Nr.)**")
+
     sdf = pd.DataFrame(summary)
-    st.dataframe(sdf, hide_index=True, use_container_width=True)
     if summary:
-        t1, t2, t3 = st.columns(3)
-        t1.metric("Total ordered", int(sdf["Ordered"].sum()))
-        t2.metric("In delivery advices", int(sdf["Delivered"].sum()))
-        t3.metric("Available now", int(sdf["Available"].sum()))
-        s1, s2, s3 = st.columns(3)
-        s1.metric("Total SQM", f"{sdf['Total SQM'].sum():.2f}")
-        s2.metric("Available SQM", f"{sdf['Available SQM'].sum():.2f}")
-        s3.metric("Available KG", f"{int(sdf['Available KG'].sum()):,}")
+        k1, k2, k3, k4, k5, k6 = st.columns(6)
+        k1.metric("Orders", len(summary))
+        k2.metric("Ordered QTY", int(sdf["Ordered"].sum()))
+        k3.metric("Delivered QTY", int(sdf["Delivered"].sum()))
+        k4.metric("Available QTY", int(sdf["Available"].sum()))
+        k5.metric("Available SQM", f"{sdf['Available SQM'].sum():.2f}")
+        k6.metric("Available KG", f"{int(sdf['Available KG'].sum()):,}")
+    else:
+        st.info("No matching orders found for this search / filter.")
 
-    
-
-    st.markdown("**Items**")
-    labels = {r["doc_id"]: f"{r['order_no']} | DNs: {r['dn_no'] or '-'} | {r['customer']}" for r in docs}
-    pick = st.selectbox(
-        "Show items of",
-        ["All orders above"] + list(labels),
-        format_func=lambda k: k if k == "All orders above" else labels[k],
+    tab_orders, tab_items, tab_manage = st.tabs(
+        ["📋 Orders Overview", "📦 Items Breakdown", "🗑 Remove / Delete"]
     )
-    idf = pd.DataFrame(item_rows)
-    if not idf.empty:
-        if pick != "All orders above":
-            idf = idf[idf["_doc"] == pick]
-        only = st.checkbox("Only items that still have quantity available")
-        if only:
-            idf = idf[idf["Available"] > 0]
-        st.dataframe(idf.drop(columns="_doc"), hide_index=True, use_container_width=True)
 
-    with st.expander("🗑 Remove a merged Delivery Note source or delete an entire order"):
-        if not labels:
+    with tab_orders:
+        if summary:
+            st.dataframe(
+                sdf,
+                hide_index=True,
+                use_container_width=True,
+                column_config={
+                    "Done %": st.column_config.ProgressColumn(
+                        "Done %", min_value=0, max_value=100, format="%.0f%%"
+                    )
+                },
+            )
+            st.caption(f"Showing {len(summary)} order(s) | Total SQM: {sdf['Total SQM'].sum():.2f}")
+        else:
+            st.info("No orders to display.")
+
+    with tab_items:
+        labels_filt = {
+            r["doc_id"]: f"{r['order_no']} | DNs: {r['dn_no'] or '-'} | {r['customer']}"
+            for r in filtered_docs
+        }
+        idf = pd.DataFrame(item_rows)
+        if not idf.empty:
+            ic1, ic2 = st.columns([3, 1.5])
+            pick = ic1.selectbox(
+                "Show items of",
+                ["All orders above"] + list(labels_filt),
+                format_func=lambda k: k if k == "All orders above" else labels_filt[k],
+            )
+            only = ic2.checkbox("Only items with quantity available")
+            if pick != "All orders above":
+                idf = idf[idf["_doc"] == pick]
+            if only:
+                idf = idf[idf["Available"] > 0]
+            st.dataframe(idf.drop(columns="_doc"), hide_index=True, use_container_width=True)
+        else:
+            st.info("No items to display.")
+
+    with tab_manage:
+        labels_all = {
+            r["doc_id"]: f"{r['order_no']} | DNs: {r['dn_no'] or '-'} | {r['customer']}"
+            for r in docs
+        }
+        if not labels_all:
             st.info("No order available to remove (already deleted, or your search shows none).")
         else:
-            victim = st.selectbox("Order", list(labels), format_func=lambda k: labels[k], key="del_doc")
+            victim = st.selectbox("Order", list(labels_all), format_func=lambda k: labels_all[k], key="del_doc")
             ord_no = victim.replace("ORD_", "", 1)
             full = get_full_merged_doc(ord_no)
             if full and len(full.get("sources", [])) > 1:
@@ -2048,6 +2150,7 @@ def page_database():
                 delete_doc(victim)
                 ss.flash = "Order deleted."
                 st.rerun()
+
 
 # ---------------------------------------------------------------- 4: saved delivery advices
 def page_advices():
@@ -2076,12 +2179,13 @@ def page_advices():
                 rec["customer"],
                 rec["project"],
                 rec["truck"],
+                _advice_by_text(rec),
             )
         ).lower()
 
     q = st.text_input(
         "🔍 Find",
-        placeholder="Delivery Advice no. / Order no. / PI no. / Delivery Note no. / customer",
+        placeholder="Delivery Advice no. / Order no. / PI no. / Delivery Note no. / customer / user",
     ).strip().lower()
     matches = [r for r in recs if all(w in hay(r) for w in q.split())] if q else recs
     if not matches:
@@ -2100,6 +2204,7 @@ def page_advices():
                     "Customer": r["customer"],
                     "Truck": r["truck"],
                     "Pieces": sum(int(l["qty"]) for l in r["lines"]),
+                    "By": _advice_by_text(r),
                 }
                 for r in shown
             ]
@@ -2111,10 +2216,14 @@ def page_advices():
     if not q and len(matches) > 5:
         st.caption(f"Showing the latest 5 of {len(matches)}. Type in **Find** to search the others.")
 
-    st.markdown("**Open one to edit, download or delete**")
+    st.markdown("**Open one to edit, download or delete**" if is_admin else "**Open one to edit or download**")
     nos = [r["da_no"] for r in matches]
     da = st.selectbox("Delivery Advice #", nos, label_visibility="collapsed")
     rec = next(r for r in recs if r["da_no"] == da)
+    by_info = _advice_by_text(rec)
+    if by_info:
+        st.caption(f"Delivery Advice by: **{by_info}**")
+
     doc = doc_by_id(rec.get("doc_id"), rec.get("order_no"))
     if doc:
         full = get_full_merged_doc(doc["order_no"])
@@ -2178,24 +2287,28 @@ def page_advices():
                 lines,
                 rec.get("created"),
                 source_id=rec.get("source_id"),
+                prev_rec=rec,
             ),
             old_no=da,
         )
-        ss.flash = f"{new_no} updated."
+        flow_reset()
+        ss.flash = f"{new_no} updated. Any reduced quantities returned to the order."
         st.rerun()
     if lines:
         c2.download_button(
             "📥 Download PDF",
-            advice_pdf(d, lines),
+            advice_pdf(d, lines, by_text=by_info),
             file_name=f"DELIVERY_ADVICE_{new_no}_{rec['order_no']}.pdf",
             mime="application/pdf",
         )
-    with st.expander("🗑 Delete this delivery advice"):
-        st.caption("Its quantities go back to the database as available.")
-        if st.checkbox("Yes, delete it", key=key + "_yes") and st.button("Delete", key=key + "_del"):
-            delete_advice(da)
-            ss.flash = f"{da} deleted. Quantities are available again."
-            st.rerun()
+    if is_admin:
+        with st.expander("🗑 Delete this delivery advice"):
+            st.caption("Its quantities go back to the database as available.")
+            if st.checkbox("Yes, delete it", key=key + "_yes") and st.button("Delete", key=key + "_del"):
+                delete_advice(da)
+                flow_reset()
+                ss.flash = f"{da} deleted. Quantities are available again."
+                st.rerun()
 
 
 # ---------------------------------------------------------------- 5: backup (Admin Only)
@@ -2333,8 +2446,6 @@ def page_users():
                 st.rerun()
 
 
-# =====================================================================
-#  ROUTER (server-enforced role guard)
 # ---------------------------------------------------------------- recycle bin
 def _trash_put(kind, label, files, extra=None):
     stamp = datetime.now().strftime("%Y%m%d%H%M%S%f")
@@ -2484,6 +2595,10 @@ def page_trash():
             shutil.rmtree(os.path.join(TRASH_DIR, m["folder"]), ignore_errors=True)
             ss.flash = f"{m['label']} permanently deleted."
             st.rerun()
+
+
+# =====================================================================
+#  ROUTER (server-enforced role guard)
 # =====================================================================
 if page == "1. Make Delivery Advice (from database)":
     page_make(True)
