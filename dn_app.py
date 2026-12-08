@@ -283,6 +283,10 @@ def render_login_gate():
             max-width: 440px !important;
             padding-top: 7vh !important;
           }}
+          @keyframes srvCardIn {{
+            from {{ opacity: 0; transform: translateY(14px) scale(0.985); }}
+            to {{ opacity: 1; transform: translateY(0) scale(1); }}
+          }}
           div[data-testid="stForm"] {{
             background: rgba(12, 16, 28, 0.56) !important;
             backdrop-filter: blur(28px) saturate(165%) !important;
@@ -291,6 +295,7 @@ def render_login_gate():
             border-radius: 26px !important;
             box-shadow: 0 28px 80px rgba(0,0,0,0.65), inset 0 1px 0 rgba(255,255,255,0.32) !important;
             padding: 28px 28px 24px 28px !important;
+            animation: srvCardIn 0.45s cubic-bezier(0.16, 1, 0.3, 1) both;
           }}
           div[data-testid="stForm"] label {{
             color: rgba(255,255,255,0.85) !important;
@@ -312,6 +317,12 @@ def render_login_gate():
             border-radius: 12px !important;
             width: 100% !important;
             margin-top: 8px !important;
+            transition: transform 0.16s ease, filter 0.16s ease;
+          }}
+          div[data-testid="stForm"] button[kind="primaryFormSubmit"]:hover,
+          div[data-testid="stForm"] button[type="submit"]:hover {{
+            transform: translateY(-1px);
+            filter: brightness(1.06);
           }}
         </style>
         """,
@@ -488,11 +499,17 @@ def parse_order_pdf(blob: bytes):
     destination = re.sub(r"\s*Delivery\s*$", "", destination, flags=re.I).strip().upper()
 
     total_kg = 0.0
-    for m_w in re.finditer(r"([\d,]+(?:\.\d+)?)\s*kgs?\b", text, re.I):
+    for m_w in re.finditer(r"total\s*kgs?\.?\s*:?\s*([\d,]+(?:\.\d+)?)", text, re.I):
         try:
             total_kg = max(total_kg, float(m_w.group(1).replace(",", "")))
         except Exception:
             pass
+    if not total_kg:
+        for m_w in re.finditer(r"([\d,]+(?:\.\d+)?)\s*kgs?\b", text, re.I):
+            try:
+                total_kg = max(total_kg, float(m_w.group(1).replace(",", "")))
+            except Exception:
+                pass
     if not total_kg:
         m_tot = re.search(
             r"(?:total\s*(?:net|gross)?\s*weight|net\s*weight|gross\s*weight)\s*:?\s*([\d,]+(?:\.\d+)?)",
@@ -749,13 +766,15 @@ def build_dn_pdf(d, rows):
         )
     else:
         sig_cell = ""
+    nw_txt = str(d.get("net_weight") or "").strip()
+    gw_txt = str(d.get("gross_weight") or "").strip()
     t2 = Table(
         [
             [
                 Paragraph("TRUCK #:", sm),
                 Paragraph(d["truck"], red),
                 Paragraph("NET WEIGHT (KGS)", sm),
-                "",
+                Paragraph(nw_txt, p_cellb) if nw_txt else "",
                 Paragraph("AUTHORISED<br/>SIGNATURE", sm),
                 sig_cell,
             ],
@@ -763,7 +782,7 @@ def build_dn_pdf(d, rows):
                 Paragraph("DRIVER", sm),
                 Paragraph(d["driver"], red),
                 Paragraph("GROSS WEIGHT (KGS)", sm),
-                "",
+                Paragraph(gw_txt, p_cellb) if gw_txt else "",
                 "",
                 "",
             ],
@@ -971,7 +990,7 @@ def _migrate_legacy_orders():
 
 
 def _sync_missing_pdf_items():
-    if ss.get("_synced_pdf_items"):
+    if ss.get("_synced_pdf_v2"):
         return
     for f in sorted(os.listdir(ORDERS_DIR)):
         if not (f.startswith("ORD_") and f.endswith(".json")):
@@ -990,8 +1009,12 @@ def _sync_missing_pdf_items():
                 if not os.path.exists(pdf_path):
                     continue
                 with open(pdf_path, "rb") as pf:
-                    _, parsed = parse_order_pdf(pf.read())
+                    parsed_hdr, parsed = parse_order_pdf(pf.read())
+                if not float(src.get("weight_kg") or 0) and float(parsed_hdr.get("weight_kg") or 0) > 0:
+                    src["weight_kg"] = float(parsed_hdr["weight_kg"])
+                    changed = True
                 by_no = {int(it["item_no"]): it for it in src.get("items", [])}
+                items_changed = False
                 for pit in parsed:
                     ino = int(pit["item_no"])
                     if ino not in by_no:
@@ -1003,11 +1026,13 @@ def _sync_missing_pdf_items():
                             "order_qty": int(pit.get("order_qty", 0)),
                             "description": str(pit.get("description", "")),
                         }
+                        items_changed = True
                         changed = True
                     elif not by_no[ino].get("ref") and pit.get("ref"):
                         by_no[ino]["ref"] = str(pit["ref"])
+                        items_changed = True
                         changed = True
-                if changed:
+                if items_changed:
                     src["items"] = [by_no[k] for k in sorted(by_no)]
             if changed:
                 merged = _merge_sources(order_no, sources)
@@ -1015,9 +1040,7 @@ def _sync_missing_pdf_items():
                     json.dump(merged, fh, ensure_ascii=False, indent=1)
         except Exception:
             pass
-    ss["_synced_pdf_items"] = True
-
-
+    ss["_synced_pdf_v2"] = True
 def load_index():
     _migrate_legacy_orders()
     _sync_missing_pdf_items()
@@ -1086,6 +1109,8 @@ def find_docs(number):
         ):
             hits.append(r)
     return hits
+
+
 # ---------------------------------------------------------------- delivery advices
 def adv_path(no):
     return os.path.join(ADVICES_DIR, f"DA_{no}.json")
@@ -1234,14 +1259,63 @@ def order_sqm_kg(order_no, its, dm):
     if full:
         active, rem_map = _source_remaining_map(order_no, full.get("sources", []))
         for s in active:
-            items_s = s.get("items", [])
-            tot_qty = sum(int(it.get("order_qty", 0)) for it in items_s)
-            s_rem = rem_map.get(s["source_id"], {})
-            rem_qty = sum(max(0, s_rem.get(int(it["item_no"]), 0)) for it in items_s)
             kg = _source_weight_kg(s)
-            if kg > 0 and tot_qty > 0:
-                avail_kg += kg * (rem_qty / tot_qty)
+            if kg <= 0:
+                continue
+            items_s = s.get("items", [])
+            tot_s_sqm = sum(
+                (int(it["width"]) * int(it["height"]) / 1_000_000) * int(it.get("order_qty", 0))
+                for it in items_s
+            )
+            s_rem = rem_map.get(s["source_id"], {})
+            if tot_s_sqm > 0:
+                rem_s_sqm = sum(
+                    (int(it["width"]) * int(it["height"]) / 1_000_000)
+                    * max(0, s_rem.get(int(it["item_no"]), 0))
+                    for it in items_s
+                )
+                avail_kg += kg * (rem_s_sqm / tot_s_sqm)
+            else:
+                tot_qty = sum(int(it.get("order_qty", 0)) for it in items_s)
+                rem_qty = sum(max(0, s_rem.get(int(it["item_no"]), 0)) for it in items_s)
+                if tot_qty > 0:
+                    avail_kg += kg * (rem_qty / tot_qty)
     return tot_sqm, avail_sqm, avail_kg
+
+
+def _kg_per_piece_map(order_no, items, source_id=None, header_kg=0.0):
+    """Returns {item_no: weight_per_piece_kg} distributed proportionally by glass area."""
+    out = {int(i["item_no"]): 0.0 for i in items}
+    total_kg = float(header_kg or 0)
+    calc_items = items
+    if total_kg <= 0 and order_no:
+        full = get_full_merged_doc(order_no)
+        if full:
+            sources = full.get("sources", [])
+            if source_id:
+                src = next((s for s in sources if s.get("source_id") == source_id), None)
+                if src:
+                    total_kg = _source_weight_kg(src)
+                    calc_items = src.get("items", []) or items
+            else:
+                dn_sources = [s for s in sources if s.get("doc_type") == "Delivery Note" or s.get("dn_no")]
+                active = dn_sources if dn_sources else sources[-1:]
+                total_kg = sum(_source_weight_kg(s) for s in active)
+    if total_kg <= 0 or not calc_items:
+        return out
+    tot_sqm = sum(
+        (int(it["width"]) * int(it["height"]) / 1_000_000) * int(it.get("order_qty", 0))
+        for it in calc_items
+    )
+    tot_qty = sum(int(it.get("order_qty", 0)) for it in calc_items)
+    for it in calc_items:
+        ino = int(it["item_no"])
+        if tot_sqm > 0:
+            pc_sqm = int(it["width"]) * int(it["height"]) / 1_000_000
+            out[ino] = round(total_kg * (pc_sqm / tot_sqm), 3)
+        elif tot_qty > 0:
+            out[ino] = round(total_kg / tot_qty, 3)
+    return out
 
 
 def _source_header_items(order_no: str, src: dict):
@@ -1255,6 +1329,7 @@ def _source_header_items(order_no: str, src: dict):
         "project": src.get("project", ""),
         "reference": src.get("reference", ""),
         "destination": src.get("destination", ""),
+        "weight_kg": _source_weight_kg(src),
     }
     src_tag = {
         "source_id": src.get("source_id", ""),
@@ -1296,17 +1371,26 @@ def remaining_for(order_no, items, exclude=None, source_id=None):
 
 def snapshot(items, pairs):
     by = {i["item_no"]: i for i in items}
-    return [
-        dict(
-            item_no=n,
-            qty=int(q),
-            ref=by[n]["ref"],
-            width=by[n]["width"],
-            height=by[n]["height"],
-            description=by[n]["description"],
+    out = []
+    for entry in pairs:
+        if len(entry) >= 3:
+            n, q, kpc = entry[0], entry[1], float(entry[2] or 0)
+        else:
+            n, q, kpc = entry[0], entry[1], 0.0
+        qty_i = int(q)
+        out.append(
+            dict(
+                item_no=n,
+                qty=qty_i,
+                ref=by[n]["ref"],
+                width=by[n]["width"],
+                height=by[n]["height"],
+                description=by[n]["description"],
+                kg_per_pc=round(kpc, 3),
+                line_kg=round(kpc * qty_i, 2),
+            )
         )
-        for n, q in pairs
-    ]
+    return out
 
 
 def _advice_by_text(rec) -> str:
@@ -1344,6 +1428,8 @@ def advice_pdf(d, lines, by_text=""):
         truck=d["truck"],
         driver=d["driver"],
         signature=d.get("signature", ""),
+        net_weight=d.get("net_weight", ""),
+        gross_weight=d.get("gross_weight", ""),
         by_text=by_text,
     )
     return build_dn_pdf(dd, rows)
@@ -1375,7 +1461,7 @@ def flow_reset():
         del ss[k]
 
 
-def qty_grid(key, items, rem, preset=None):
+def qty_grid(key, items, rem, preset=None, kg_map=None, preset_kg=None):
     gk, vk = f"{key}_df", f"{key}_v"
     if gk not in ss:
         rows = []
@@ -1386,15 +1472,21 @@ def qty_grid(key, items, rem, preset=None):
                 if len(srcs) > 1
                 else (srcs[0]["dn_no"] or srcs[0]["partial_no"] if srcs else "")
             )
+            ino = i["item_no"]
+            if preset_kg and ino in preset_kg:
+                kpc = float(preset_kg[ino] or 0)
+            else:
+                kpc = float((kg_map or {}).get(ino, 0.0) or 0)
             rows.append(
                 {
-                    "Item": i["item_no"],
+                    "Item": ino,
                     "Size (W x H)": f"{i['width']} x {i['height']}",
                     "Ref": i["ref"],
                     "Sources": src_info,
                     "Ordered": i["order_qty"],
-                    "Available": max(0, rem[i["item_no"]]),
-                    "Qty this DN": (preset or {}).get(i["item_no"], 0),
+                    "Available": max(0, rem[ino]),
+                    "KG / pc": round(kpc, 2),
+                    "Qty this DN": (preset or {}).get(ino, 0),
                 }
             )
         ss[gk] = pd.DataFrame(rows)
@@ -1405,6 +1497,7 @@ def qty_grid(key, items, rem, preset=None):
         for r, ch in ss.get(f"{key}_grid{ss[vk]}", {}).get("edited_rows", {}).items():
             for c, v in ch.items():
                 df.loc[int(r), c] = v
+        df["KG / pc"] = pd.to_numeric(df["KG / pc"], errors="coerce").fillna(0.0).astype(float)
         df["Qty this DN"] = pd.to_numeric(df["Qty this DN"], errors="coerce").fillna(0).astype(int)
         return df
 
@@ -1448,19 +1541,25 @@ def qty_grid(key, items, rem, preset=None):
         key=f"{key}_grid{ss[vk]}",
         height=int(min(640, 36 * (n + 1) + 4)),
         disabled=["Item", "Size (W x H)", "Ref", "Sources", "Ordered", "Available"],
-        column_config={"Qty this DN": st.column_config.NumberColumn(min_value=0, step=1, required=True)},
+        column_config={
+            "KG / pc": st.column_config.NumberColumn(min_value=0.0, step=0.1, format="%.2f"),
+            "Qty this DN": st.column_config.NumberColumn(min_value=0, step=1, required=True),
+        },
     ).copy()
+    edited["KG / pc"] = pd.to_numeric(edited["KG / pc"], errors="coerce").fillna(0.0).astype(float)
     edited["Qty this DN"] = pd.to_numeric(edited["Qty this DN"], errors="coerce").fillna(0).astype(int)
-    chosen = edited[edited["Qty this DN"] > 0]
+    chosen = edited[edited["Qty this DN"] > 0].copy()
     by = {i["item_no"]: i for i in items}
     tot_a = sum(
         r["Qty this DN"] * by[r["Item"]]["width"] * by[r["Item"]]["height"] / 1e6
         for _, r in chosen.iterrows()
     )
-    m1, m2, m3 = st.columns(3)
+    tot_kg = float((chosen["Qty this DN"] * chosen["KG / pc"]).sum()) if not chosen.empty else 0.0
+    m1, m2, m3, m4 = st.columns(4)
     m1.metric("Items selected", len(chosen))
     m2.metric("Total pieces", int(chosen["Qty this DN"].sum()))
     m3.metric("Total area (m²)", f"{tot_a:.2f}")
+    m4.metric("Total weight (kg)", f"{tot_kg:,.2f}")
     over = chosen[chosen["Qty this DN"] > chosen["Available"]]
     if not over.empty:
         msg = "  \n".join(
@@ -1477,7 +1576,7 @@ def qty_grid(key, items, rem, preset=None):
     return chosen
 
 
-def details_form(key, h, rec=None):
+def details_form(key, h, rec=None, default_kg=None):
     r = rec or {}
     user_is_admin = ss.get("auth_user", {}).get("role") == "admin"
     if rec is None:
@@ -1517,6 +1616,20 @@ def details_form(key, h, rec=None):
         r.get("driver", "OUTSOURCE" if mode == "OUTSOURCE" else ""),
         key=f"{key}_driver_{mode}",
     )
+    w1, w2 = st.columns(2)
+    auto_nw = f"{float(default_kg):.2f}" if (default_kg and float(default_kg) > 0) else ""
+    net_weight = w1.text_input(
+        "Net weight (KGS)",
+        r.get("net_weight", auto_nw) if rec is not None else auto_nw,
+        key=f"{key}_nw",
+        placeholder="e.g. 895.51",
+    )
+    gross_weight = w2.text_input(
+        "Gross weight (KGS)",
+        r.get("gross_weight", ""),
+        key=f"{key}_gw",
+        placeholder="Optional",
+    )
     c7, _c8 = st.columns(2)
     sig_choice = c7.selectbox(
         "Authorised signature",
@@ -1537,6 +1650,8 @@ def details_form(key, h, rec=None):
         destination=destination,
         truck=truck,
         driver=driver,
+        net_weight=net_weight.strip(),
+        gross_weight=gross_weight.strip(),
         signature=signature,
         customer=customer,
         project=project,
@@ -1556,6 +1671,8 @@ def to_record(d, doc_id, lines, created=None, source_id=None, prev_rec=None):
         destination=d["destination"],
         truck=d["truck"],
         driver=d["driver"],
+        net_weight=d.get("net_weight", ""),
+        gross_weight=d.get("gross_weight", ""),
         signature=d.get("signature", ""),
         customer=d["customer"],
         project=d["project"],
@@ -1629,12 +1746,29 @@ def _apply_server_theme():
             max-width: 1380px !important;
           }
 
+          @keyframes srvFadeUp {
+            from { opacity: 0; transform: translateY(10px); }
+            to { opacity: 1; transform: translateY(0); }
+          }
+          @keyframes srvPulse {
+            0%, 100% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.72); transform: scale(1); }
+            50% { box-shadow: 0 0 0 6px rgba(34, 197, 94, 0); transform: scale(1.12); }
+          }
+          @keyframes srvSheen {
+            0% { transform: translateX(-120%); }
+            55%, 100% { transform: translateX(220%); }
+          }
+          @media (prefers-reduced-motion: reduce) {
+            *, *::before, *::after { animation: none !important; transition: none !important; }
+          }
+
           /* Sidebar Control Rail */
           [data-testid="stSidebar"] {
             background: linear-gradient(180deg, #0A101F 0%, #050811 100%) !important;
             border-right: 1px solid rgba(148, 163, 184, 0.15) !important;
           }
-          [data-testid="stSidebar"] [data-baseweb="radio"] > div:first-child {
+          [data-testid="stSidebar"] [data-baseweb="radio"] > div:first-child,
+          [data-testid="stSidebar"] div[role="radiogroup"] > label > div:first-of-type {
             display: none !important;
           }
           [data-testid="stSidebar"] div[role="radiogroup"] {
@@ -1694,6 +1828,13 @@ def _apply_server_theme():
             border-radius: 14px;
             padding: 14px 16px !important;
             box-shadow: 0 10px 28px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+            animation: srvFadeUp 0.42s cubic-bezier(0.16, 1, 0.3, 1) both;
+            transition: transform 0.22s ease, border-color 0.22s ease, box-shadow 0.22s ease;
+          }
+          [data-testid="stMetric"]:hover {
+            transform: translateY(-2px);
+            border-color: rgba(56, 189, 248, 0.45);
+            box-shadow: 0 14px 32px rgba(0, 0, 0, 0.45), 0 0 18px rgba(56, 189, 248, 0.12);
           }
           [data-testid="stMetricLabel"] p {
             font-size: 11.5px !important;
@@ -1722,6 +1863,7 @@ def _apply_server_theme():
           }
           [data-testid="stTextInput"] input:focus,
           [data-testid="stDateInput"] input:focus,
+          [data-testid="stNumberInput"] input:focus,
           [data-baseweb="select"] > div:focus-within {
             border-color: #F59E0B !important;
             box-shadow: 0 0 0 2.5px rgba(245, 158, 11, 0.24) !important;
@@ -1733,7 +1875,8 @@ def _apply_server_theme():
           }
           [data-testid="stTextInput"] label p,
           [data-testid="stSelectbox"] label p,
-          [data-testid="stDateInput"] label p {
+          [data-testid="stDateInput"] label p,
+          [data-testid="stNumberInput"] label p {
             color: #CBD5E1 !important;
             font-size: 12.5px !important;
             font-weight: 600 !important;
@@ -1742,6 +1885,7 @@ def _apply_server_theme():
             border-radius: 12px !important;
             border: 1px solid rgba(148, 163, 184, 0.20) !important;
             backdrop-filter: blur(8px);
+            animation: srvFadeUp 0.34s cubic-bezier(0.16, 1, 0.3, 1) both;
           }
 
           /* Buttons */
@@ -1782,6 +1926,7 @@ def _apply_server_theme():
             border-radius: 14px !important;
             overflow: hidden;
             box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
+            animation: srvFadeUp 0.46s cubic-bezier(0.16, 1, 0.3, 1) both;
           }
           [data-testid="stExpander"] {
             background: rgba(15, 23, 42, 0.72) !important;
@@ -1807,6 +1952,7 @@ def _apply_server_theme():
             padding: 8px 16px !important;
             color: #94A3B8 !important;
             font-weight: 600 !important;
+            transition: background 0.18s ease, color 0.18s ease;
           }
           [data-baseweb="tab"][aria-selected="true"] {
             background: rgba(245, 158, 11, 0.18) !important;
@@ -1820,6 +1966,8 @@ def _apply_server_theme():
 
           /* Command Header Card */
           .srv-topbar {
+            position: relative;
+            overflow: hidden;
             display: flex;
             flex-wrap: wrap;
             align-items: center;
@@ -1831,6 +1979,16 @@ def _apply_server_theme():
             background: linear-gradient(135deg, rgba(15, 23, 42, 0.96) 0%, rgba(10, 16, 31, 0.95) 100%);
             border: 1px solid rgba(148, 163, 184, 0.22);
             box-shadow: 0 16px 38px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+            animation: srvFadeUp 0.36s cubic-bezier(0.16, 1, 0.3, 1) both;
+          }
+          .srv-topbar::after {
+            content: "";
+            position: absolute;
+            inset: 0;
+            width: 45%;
+            background: linear-gradient(90deg, transparent, rgba(56, 189, 248, 0.07), transparent);
+            pointer-events: none;
+            animation: srvSheen 7s ease-in-out infinite;
           }
           .srv-kicker {
             display: flex;
@@ -1851,6 +2009,7 @@ def _apply_server_theme():
             background: #22C55E;
             box-shadow: 0 0 8px rgba(34, 197, 94, 0.8);
             display: inline-block;
+            animation: srvPulse 2.4s ease-in-out infinite;
           }
           .srv-title {
             font-size: 24px;
@@ -1872,6 +2031,11 @@ def _apply_server_theme():
             padding: 8px 14px;
             text-align: right;
             min-width: 92px;
+            transition: transform 0.2s ease, border-color 0.2s ease;
+          }
+          .srv-chip:hover {
+            transform: translateY(-2px);
+            border-color: rgba(245, 158, 11, 0.45);
           }
           .srv-chip-lbl {
             font-size: 10px;
@@ -2005,7 +2169,6 @@ if ss.get("flash"):
     st.success(ss.pop("flash"))
 if ss.get("flash_err"):
     st.error(ss.pop("flash_err"))
-
 # ---------------------------------------------------------------- 1 & 2: make a delivery advice
 def page_make(db):
     ss.setdefault("flow_step", 1)
@@ -2052,14 +2215,23 @@ def page_make(db):
                             tot_qty = sum(int(it.get("order_qty", 0)) for it in items_s)
                             s_rem = rem_map.get(sid, {})
                             rem_qty = sum(max(0, s_rem.get(int(it["item_no"]), 0)) for it in items_s)
+                            tot_s_sqm = sum(
+                                (int(it["width"]) * int(it["height"]) / 1_000_000) * int(it.get("order_qty", 0))
+                                for it in items_s
+                            )
                             rem_sqm = sum(
                                 (int(it["width"]) * int(it["height"]) / 1_000_000)
                                 * max(0, s_rem.get(int(it["item_no"]), 0))
                                 for it in items_s
                             )
                             full_kg = _source_weight_kg(src)
-                            rem_kg = (full_kg * (rem_qty / tot_qty)) if (full_kg > 0 and tot_qty > 0) else 0.0
-                            kg_txt = f" | {rem_kg:.0f} KG" if rem_kg > 0 else ""
+                            if full_kg > 0 and tot_s_sqm > 0:
+                                rem_kg = full_kg * (rem_sqm / tot_s_sqm)
+                            elif full_kg > 0 and tot_qty > 0:
+                                rem_kg = full_kg * (rem_qty / tot_qty)
+                            else:
+                                rem_kg = 0.0
+                            kg_txt = f" | {rem_kg:,.1f} KG" if rem_kg > 0 else ""
                             entry = {
                                 "doc_id": doc_row["doc_id"],
                                 "order_no": doc_row["order_no"],
@@ -2132,9 +2304,10 @@ def page_make(db):
                 if hdr is not None and not its:
                     st.error("No item lines found in this PDF.")
                 elif hdr is not None:
+                    kg_info = f"  |  {hdr['weight_kg']:.2f} KG" if hdr.get("weight_kg") else ""
                     st.success(
                         f"{hdr['doc_type']}  |  Order {hdr['order_no']}  |  "
-                        f"{hdr['customer']}  |  {len(its)} items"
+                        f"{hdr['customer']}  |  {len(its)} items{kg_info}"
                     )
             if st.button("Next ➜", type="primary", disabled=not (hdr and its)):
                 ss.flow_h, ss.flow_items, ss.flow_doc = hdr, its, None
@@ -2150,24 +2323,37 @@ def page_make(db):
             f"{h['customer']}  |  {h['project']}"
             + (f"  |  DNs: {h['dn_no']}" if h.get("dn_no") else "")
         )
-        st.markdown("**Type the quantity next to each item you are sending.**")
+        st.markdown("**Type the quantity next to each item you are sending (you can also edit KG / pc).**")
         order_key = h["order_no"] if doc_id else None
         rem = remaining_for(order_key, items, source_id=ss.get("flow_source_id"))
-        chosen = qty_grid("flow_g", items, rem)
+        kg_map = _kg_per_piece_map(
+            order_key,
+            items,
+            source_id=ss.get("flow_source_id"),
+            header_kg=h.get("weight_kg", 0),
+        )
+        chosen = qty_grid("flow_g", items, rem, kg_map=kg_map)
         c1, c2 = st.columns(2)
         if c1.button("⬅ Back"):
             flow_reset()
             st.rerun()
         if c2.button("Next ➜", type="primary", disabled=chosen.empty):
-            ss.flow_pairs = [(int(r["Item"]), int(r["Qty this DN"])) for _, r in chosen.iterrows()]
+            ss.flow_pairs = [
+                (int(r["Item"]), int(r["Qty this DN"]), float(r["KG / pc"]))
+                for _, r in chosen.iterrows()
+            ]
+            ss.pop("flow_d_nw", None)
             ss.flow_step = 3
             st.rerun()
         return
 
     st.subheader("Delivery details")
-    d = details_form("flow_d", h)
     lines = snapshot(items, ss.flow_pairs)
-    st.metric("Total pieces", sum(l["qty"] for l in lines))
+    calc_kg = round(sum(float(l.get("line_kg") or 0) for l in lines), 2)
+    d = details_form("flow_d", h, default_kg=calc_kg)
+    st_m1, st_m2 = st.columns(2)
+    st_m1.metric("Total pieces", sum(l["qty"] for l in lines))
+    st_m2.metric("Calculated weight (KG)", f"{calc_kg:,.2f}")
     saved_no = ss.get("flow_saved")
     by_txt = ss.get("auth_user", {}).get("name", "")
     b1, b2 = st.columns(2)
@@ -2284,7 +2470,16 @@ def upload_ui():
                 hdr["customer"] = c5.text_input("Customer", hdr["customer"], key=key + "c")
                 hdr["project"] = c6.text_input("Project", hdr["project"], key=key + "pr")
                 hdr["destination"] = c7.text_input("Destination", hdr["destination"], key=key + "de")
-                hdr["reference"] = st.text_input("Reference", hdr["reference"], key=key + "r")
+                r1, r2 = st.columns([3, 1])
+                hdr["reference"] = r1.text_input("Reference", hdr["reference"], key=key + "r")
+                hdr["weight_kg"] = r2.number_input(
+                    "Total Weight (KG)",
+                    min_value=0.0,
+                    value=float(hdr.get("weight_kg") or 0.0),
+                    step=1.0,
+                    format="%.2f",
+                    key=key + "w",
+                )
                 st.caption("Items (you can edit any cell, add or delete rows):")
                 df_it = pd.DataFrame(its, columns=["item_no", "ref", "width", "height", "order_qty", "description"])
                 ed = st.data_editor(df_it, num_rows="dynamic", hide_index=True, use_container_width=True, key=key + "t")
@@ -2353,6 +2548,8 @@ def upload_ui():
             ss.flash_err = "Skipped: " + "; ".join(errors)
         if saved_count or errors:
             st.rerun()
+
+
 def page_database():
     st.subheader("Orders Database")
     idx = load_index()
@@ -2421,14 +2618,17 @@ def page_database():
                 "Available": avail,
                 "Total SQM": round(tot_sqm, 2),
                 "Available SQM": round(avail_sqm, 2),
-                "Available KG": round(avail_kg),
+                "Available KG": round(avail_kg, 2),
                 "Sources": r.get("n_sources", 1),
             }
         )
+        kg_pc_map = _kg_per_piece_map(r["order_no"], its)
         for i in its:
             e = dm.get((r["order_no"], i["item_no"]), dict(qty=0, das={}))
             srcs = i.get("sources") or []
             src_txt = ", ".join(f"{s['dn_no'] or s['partial_no']} ({s['qty']})" for s in srcs)
+            avail_i = max(0, i["order_qty"] - e["qty"])
+            kpc = float(kg_pc_map.get(int(i["item_no"]), 0.0) or 0)
             item_rows.append(
                 {
                     "Order": r["order_no"],
@@ -2439,7 +2639,9 @@ def page_database():
                     "Merged From": src_txt,
                     "Ordered": i["order_qty"],
                     "Delivered": e["qty"],
-                    "Available": max(0, i["order_qty"] - e["qty"]),
+                    "Available": avail_i,
+                    "KG / pc": round(kpc, 2),
+                    "Available KG": round(avail_i * kpc, 2),
                     "In Delivery Advice": ", ".join(f"{k} ({v})" for k, v in e["das"].items()),
                     "_doc": r["doc_id"],
                 }
@@ -2453,7 +2655,7 @@ def page_database():
         k3.metric("Delivered QTY", int(sdf["Delivered"].sum()))
         k4.metric("Available QTY", int(sdf["Available"].sum()))
         k5.metric("Available SQM", f"{sdf['Available SQM'].sum():.2f}")
-        k6.metric("Available KG", f"{int(sdf['Available KG'].sum()):,}")
+        k6.metric("Available KG", f"{sdf['Available KG'].sum():,.1f}")
     else:
         st.info("No matching orders found for this search / filter.")
 
@@ -2584,6 +2786,7 @@ def page_advices():
                     "Customer": r["customer"],
                     "Truck": r["truck"],
                     "Pieces": sum(int(l["qty"]) for l in r["lines"]),
+                    "Weight (KG)": r.get("net_weight") or round(sum(float(l.get("line_kg") or 0) for l in r["lines"]), 2) or "",
                     "By": _advice_by_text(r),
                 }
                 for r in shown
@@ -2648,10 +2851,36 @@ def page_advices():
         if doc
         else {i["item_no"]: i["order_qty"] for i in items}
     )
-    chosen = qty_grid(
-        key + "_g", items, rem, preset={l["item_no"]: int(l["qty"]) for l in rec["lines"]}
+    kg_map = (
+        _kg_per_piece_map(
+            h["order_no"],
+            items,
+            source_id=rec.get("source_id"),
+            header_kg=h.get("weight_kg", 0),
+        )
+        if doc
+        else {}
     )
-    lines = snapshot(items, [(int(r["Item"]), int(r["Qty this DN"])) for _, r in chosen.iterrows()])
+    preset_kg = {
+        int(l["item_no"]): float(l["kg_per_pc"])
+        for l in rec["lines"]
+        if l.get("kg_per_pc") is not None
+    }
+    chosen = qty_grid(
+        key + "_g",
+        items,
+        rem,
+        preset={l["item_no"]: int(l["qty"]) for l in rec["lines"]},
+        kg_map=kg_map,
+        preset_kg=preset_kg,
+    )
+    lines = snapshot(
+        items,
+        [
+            (int(r["Item"]), int(r["Qty this DN"]), float(r["KG / pc"]))
+            for _, r in chosen.iterrows()
+        ],
+    )
 
     new_no = d["da_no"]
     bad = not re.fullmatch(r"[A-Za-z0-9_-]+", new_no or "")
