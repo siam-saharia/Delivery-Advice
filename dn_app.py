@@ -242,10 +242,18 @@ def _render_dispatch_logo_html() -> str:
         <svg width="28" height="28" viewBox="0 0 32 32" fill="none" aria-hidden="true">
           <rect x="3" y="8" width="16" height="12" rx="2.5" stroke="#FBBF24" stroke-width="2"/>
           <path d="M19 12H25L28 16V20H19V12Z" stroke="#FBBF24" stroke-width="2" stroke-linejoin="round"/>
-          <circle cx="9" cy="22.5" r="2.2" fill="#F8FAFC"/>
-          <circle cx="23" cy="22.5" r="2.2" fill="#F8FAFC"/>
-          <path d="M6 12.5H15" stroke="#38BDF8" stroke-width="1.6" stroke-linecap="round">
-            <animate attributeName="opacity" values="0.35;1;0.35" dur="2.4s" repeatCount="indefinite"/>
+          <circle cx="9" cy="22.5" r="2.2" fill="#38BDF8">
+            <animate attributeName="r" values="2.0;2.5;2.0" dur="1.6s" repeatCount="indefinite"/>
+          </circle>
+          <circle cx="23" cy="22.5" r="2.2" fill="#38BDF8">
+            <animate attributeName="r" values="2.0;2.5;2.0" dur="1.6s" begin="0.4s" repeatCount="indefinite"/>
+          </circle>
+          <path d="M5 12H16" stroke="#38BDF8" stroke-width="1.8" stroke-linecap="round">
+            <animate attributeName="x1" values="5;10;5" dur="2.2s" repeatCount="indefinite"/>
+            <animate attributeName="opacity" values="0.3;1;0.3" dur="2.2s" repeatCount="indefinite"/>
+          </path>
+          <path d="M6 15.5H13" stroke="#FBBF24" stroke-width="1.5" stroke-linecap="round">
+            <animate attributeName="opacity" values="0.25;0.95;0.25" dur="1.8s" begin="0.5s" repeatCount="indefinite"/>
           </path>
         </svg>
       </div>
@@ -284,18 +292,18 @@ def render_login_gate():
             padding-top: 7vh !important;
           }}
           @keyframes srvCardIn {{
-            from {{ opacity: 0; transform: translateY(14px) scale(0.985); }}
+            from {{ opacity: 0; transform: translateY(18px) scale(0.975); }}
             to {{ opacity: 1; transform: translateY(0) scale(1); }}
           }}
           div[data-testid="stForm"] {{
-            background: rgba(12, 16, 28, 0.56) !important;
+            background: rgba(12, 16, 28, 0.58) !important;
             backdrop-filter: blur(28px) saturate(165%) !important;
             -webkit-backdrop-filter: blur(28px) saturate(165%) !important;
             border: 1px solid rgba(255, 255, 255, 0.24) !important;
             border-radius: 26px !important;
             box-shadow: 0 28px 80px rgba(0,0,0,0.65), inset 0 1px 0 rgba(255,255,255,0.32) !important;
             padding: 28px 28px 24px 28px !important;
-            animation: srvCardIn 0.45s cubic-bezier(0.16, 1, 0.3, 1) both;
+            animation: srvCardIn 0.5s cubic-bezier(0.16, 1, 0.3, 1) both;
           }}
           div[data-testid="stForm"] label {{
             color: rgba(255,255,255,0.85) !important;
@@ -768,6 +776,7 @@ def build_dn_pdf(d, rows):
         sig_cell = ""
     nw_txt = str(d.get("net_weight") or "").strip()
     gw_txt = str(d.get("gross_weight") or "").strip()
+    amt_note = str(d.get("amount_note") or "").strip()
     t2 = Table(
         [
             [
@@ -786,7 +795,7 @@ def build_dn_pdf(d, rows):
                 "",
                 "",
             ],
-            [Paragraph("-", smc), "", "", "", "", ""],
+            [Paragraph(amt_note or "-", smc), "", "", "", "", ""],
         ],
         colWidths=[34, 116.5, 172, 44, 57, 92.8],
         style=TableStyle(
@@ -1373,21 +1382,22 @@ def snapshot(items, pairs):
     by = {i["item_no"]: i for i in items}
     out = []
     for entry in pairs:
-        if len(entry) >= 3:
-            n, q, kpc = entry[0], entry[1], float(entry[2] or 0)
-        else:
-            n, q, kpc = entry[0], entry[1], 0.0
-        qty_i = int(q)
+        n = entry[0]
+        q = int(entry[1])
+        kpc = float(entry[2] or 0) if len(entry) >= 3 else 0.0
+        apc = float(entry[3] or 0) if len(entry) >= 4 else 0.0
         out.append(
             dict(
                 item_no=n,
-                qty=qty_i,
+                qty=q,
                 ref=by[n]["ref"],
                 width=by[n]["width"],
                 height=by[n]["height"],
                 description=by[n]["description"],
                 kg_per_pc=round(kpc, 3),
-                line_kg=round(kpc * qty_i, 2),
+                line_kg=round(kpc * q, 2),
+                amount_per_pc=round(apc, 2),
+                line_amount=round(apc * q, 2),
             )
         )
     return out
@@ -1415,6 +1425,10 @@ def advice_pdf(d, lines, by_text=""):
         )
         for l in lines
     ]
+    amt_note = ""
+    if d.get("show_amount_pdf") and (d.get("total_amount") or "").strip():
+        cur = (d.get("currency") or "SAR").strip()
+        amt_note = f"Total Amount: {cur} {d['total_amount'].strip()}"
     dd = dict(
         dn_no=d["da_no"],
         order_no=d["order_no"],
@@ -1430,6 +1444,7 @@ def advice_pdf(d, lines, by_text=""):
         signature=d.get("signature", ""),
         net_weight=d.get("net_weight", ""),
         gross_weight=d.get("gross_weight", ""),
+        amount_note=amt_note,
         by_text=by_text,
     )
     return build_dn_pdf(dd, rows)
@@ -1461,8 +1476,9 @@ def flow_reset():
         del ss[k]
 
 
-def qty_grid(key, items, rem, preset=None, kg_map=None, preset_kg=None):
+def qty_grid(key, items, rem, preset=None, kg_map=None, preset_kg=None, preset_amt=None):
     gk, vk = f"{key}_df", f"{key}_v"
+    by = {i["item_no"]: i for i in items}
     if gk not in ss:
         rows = []
         for i in items:
@@ -1477,6 +1493,7 @@ def qty_grid(key, items, rem, preset=None, kg_map=None, preset_kg=None):
                 kpc = float(preset_kg[ino] or 0)
             else:
                 kpc = float((kg_map or {}).get(ino, 0.0) or 0)
+            apc = float((preset_amt or {}).get(ino, 0.0) or 0)
             rows.append(
                 {
                     "Item": ino,
@@ -1486,6 +1503,7 @@ def qty_grid(key, items, rem, preset=None, kg_map=None, preset_kg=None):
                     "Ordered": i["order_qty"],
                     "Available": max(0, rem[ino]),
                     "KG / pc": round(kpc, 2),
+                    "Amount / pc": round(apc, 2),
                     "Qty this DN": (preset or {}).get(ino, 0),
                 }
             )
@@ -1498,6 +1516,7 @@ def qty_grid(key, items, rem, preset=None, kg_map=None, preset_kg=None):
             for c, v in ch.items():
                 df.loc[int(r), c] = v
         df["KG / pc"] = pd.to_numeric(df["KG / pc"], errors="coerce").fillna(0.0).astype(float)
+        df["Amount / pc"] = pd.to_numeric(df["Amount / pc"], errors="coerce").fillna(0.0).astype(float)
         df["Qty this DN"] = pd.to_numeric(df["Qty this DN"], errors="coerce").fillna(0).astype(int)
         return df
 
@@ -1506,13 +1525,30 @@ def qty_grid(key, items, rem, preset=None, kg_map=None, preset_kg=None):
         ss[vk] += 1
         st.rerun()
 
-    q1, _ = st.columns([3, 2])
+    q1, q2, q3 = st.columns([2.6, 1.2, 1.2])
     rng = q1.text_input(
         "Quick fill - item numbers",
         placeholder="e.g. 40-45, 49, 12:2, 13-16:1",
         help="40-45 or 49 = available quantity. 12:2 = item 12 qty 2. 13-16:1 = items 13-16 qty 1.",
         key=f"{key}_rng",
     )
+    rate_sqm = q2.number_input(
+        "Glass Rate / m² (Amount)",
+        min_value=0.0,
+        step=5.0,
+        format="%.2f",
+        key=f"{key}_rsqm",
+        help="Enter price per m² and click Apply Rate / m² to calculate Amount / pc for every glass.",
+    )
+    q3.markdown("<div style='height:27px'></div>", unsafe_allow_html=True)
+    if q3.button("💲 Apply Rate / m²", key=f"{key}_apply_rate", use_container_width=True):
+        df = current()
+        df["Amount / pc"] = [
+            round((by[int(r["Item"])]["width"] * by[int(r["Item"])]["height"] / 1_000_000) * float(rate_sqm), 2)
+            for _, r in df.iterrows()
+        ]
+        apply(df)
+
     b1, b2, b3 = st.columns(3)
     if b1.button("⚡ Fill these items", key=f"{key}_b1"):
         df = current()
@@ -1543,23 +1579,26 @@ def qty_grid(key, items, rem, preset=None, kg_map=None, preset_kg=None):
         disabled=["Item", "Size (W x H)", "Ref", "Sources", "Ordered", "Available"],
         column_config={
             "KG / pc": st.column_config.NumberColumn(min_value=0.0, step=0.1, format="%.2f"),
+            "Amount / pc": st.column_config.NumberColumn(min_value=0.0, step=1.0, format="%.2f"),
             "Qty this DN": st.column_config.NumberColumn(min_value=0, step=1, required=True),
         },
     ).copy()
     edited["KG / pc"] = pd.to_numeric(edited["KG / pc"], errors="coerce").fillna(0.0).astype(float)
+    edited["Amount / pc"] = pd.to_numeric(edited["Amount / pc"], errors="coerce").fillna(0.0).astype(float)
     edited["Qty this DN"] = pd.to_numeric(edited["Qty this DN"], errors="coerce").fillna(0).astype(int)
     chosen = edited[edited["Qty this DN"] > 0].copy()
-    by = {i["item_no"]: i for i in items}
     tot_a = sum(
         r["Qty this DN"] * by[r["Item"]]["width"] * by[r["Item"]]["height"] / 1e6
         for _, r in chosen.iterrows()
     )
     tot_kg = float((chosen["Qty this DN"] * chosen["KG / pc"]).sum()) if not chosen.empty else 0.0
-    m1, m2, m3, m4 = st.columns(4)
+    tot_amt = float((chosen["Qty this DN"] * chosen["Amount / pc"]).sum()) if not chosen.empty else 0.0
+    m1, m2, m3, m4, m5 = st.columns(5)
     m1.metric("Items selected", len(chosen))
     m2.metric("Total pieces", int(chosen["Qty this DN"].sum()))
     m3.metric("Total area (m²)", f"{tot_a:.2f}")
     m4.metric("Total weight (kg)", f"{tot_kg:,.2f}")
+    m5.metric("Total amount", f"{tot_amt:,.2f}")
     over = chosen[chosen["Qty this DN"] > chosen["Available"]]
     if not over.empty:
         msg = "  \n".join(
@@ -1576,7 +1615,7 @@ def qty_grid(key, items, rem, preset=None, kg_map=None, preset_kg=None):
     return chosen
 
 
-def details_form(key, h, rec=None, default_kg=None):
+def details_form(key, h, rec=None, default_kg=None, default_amt=None):
     r = rec or {}
     user_is_admin = ss.get("auth_user", {}).get("role") == "admin"
     if rec is None:
@@ -1616,7 +1655,7 @@ def details_form(key, h, rec=None, default_kg=None):
         r.get("driver", "OUTSOURCE" if mode == "OUTSOURCE" else ""),
         key=f"{key}_driver_{mode}",
     )
-    w1, w2 = st.columns(2)
+    w1, w2, w3, w4 = st.columns([1.2, 1.2, 0.8, 1.2])
     auto_nw = f"{float(default_kg):.2f}" if (default_kg and float(default_kg) > 0) else ""
     net_weight = w1.text_input(
         "Net weight (KGS)",
@@ -1630,7 +1669,22 @@ def details_form(key, h, rec=None, default_kg=None):
         key=f"{key}_gw",
         placeholder="Optional",
     )
-    c7, _c8 = st.columns(2)
+    curr_opts = ["SAR", "USD", "AED", "EUR"]
+    cur_def = r.get("currency", "SAR")
+    currency = w3.selectbox(
+        "Currency",
+        curr_opts,
+        index=curr_opts.index(cur_def) if cur_def in curr_opts else 0,
+        key=f"{key}_cur",
+    )
+    auto_amt = f"{float(default_amt):.2f}" if (default_amt and float(default_amt) > 0) else ""
+    total_amount = w4.text_input(
+        "Total amount",
+        r.get("total_amount", auto_amt) if rec is not None else auto_amt,
+        key=f"{key}_amt",
+        placeholder="Optional",
+    )
+    c7, c8 = st.columns(2)
     sig_choice = c7.selectbox(
         "Authorised signature",
         SIGNERS,
@@ -1638,6 +1692,12 @@ def details_form(key, h, rec=None, default_kg=None):
         key=f"{key}_sig",
     )
     signature = "" if sig_choice == "EMPTY" else sig_choice
+    c8.markdown("<div style='height:27px'></div>", unsafe_allow_html=True)
+    show_amount_pdf = c8.checkbox(
+        "Print Total Amount on PDF",
+        value=bool(r.get("show_amount_pdf", False)),
+        key=f"{key}_sap",
+    )
     with st.expander("More (customer / project / reference / terms)"):
         customer = st.text_input("Customer", r.get("customer", h["customer"]), key=f"{key}_cu")
         project = st.text_input("Project", r.get("project", h["project"]), key=f"{key}_pr")
@@ -1652,6 +1712,9 @@ def details_form(key, h, rec=None, default_kg=None):
         driver=driver,
         net_weight=net_weight.strip(),
         gross_weight=gross_weight.strip(),
+        currency=currency,
+        total_amount=total_amount.strip(),
+        show_amount_pdf=show_amount_pdf,
         signature=signature,
         customer=customer,
         project=project,
@@ -1673,6 +1736,9 @@ def to_record(d, doc_id, lines, created=None, source_id=None, prev_rec=None):
         driver=d["driver"],
         net_weight=d.get("net_weight", ""),
         gross_weight=d.get("gross_weight", ""),
+        currency=d.get("currency", "SAR"),
+        total_amount=d.get("total_amount", ""),
+        show_amount_pdf=bool(d.get("show_amount_pdf", False)),
         signature=d.get("signature", ""),
         customer=d["customer"],
         project=d["project"],
@@ -1724,14 +1790,50 @@ def _apply_server_theme():
             font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
             color: #E2E8F0;
           }
+          @keyframes srvAurora {
+            0% { background-position: 0% 0%, 100% 100%, 0 0; }
+            50% { background-position: 100% 18%, 0% 82%, 12px 12px; }
+            100% { background-position: 0% 0%, 100% 100%, 0 0; }
+          }
+          @keyframes srvFadeUp {
+            from { opacity: 0; transform: translateY(14px) scale(0.985); }
+            to { opacity: 1; transform: translateY(0) scale(1); }
+          }
+          @keyframes srvPulse {
+            0%, 100% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.85); transform: scale(1); }
+            50% { box-shadow: 0 0 0 8px rgba(34, 197, 94, 0); transform: scale(1.18); }
+          }
+          @keyframes srvSheen {
+            0% { transform: translateX(-140%) skewX(-18deg); }
+            55%, 100% { transform: translateX(260%) skewX(-18deg); }
+          }
+          @keyframes srvLaser {
+            0% { transform: translateX(-100%); opacity: 0.2; }
+            50% { opacity: 1; }
+            100% { transform: translateX(220%); opacity: 0.2; }
+          }
+          @keyframes srvEq {
+            0%, 100% { height: 4px; opacity: 0.55; }
+            50% { height: 13px; opacity: 1; }
+          }
+          @keyframes srvFlow {
+            0% { background-position: 0% 50%; }
+            50% { background-position: 100% 50%; }
+            100% { background-position: 0% 50%; }
+          }
+          @media (prefers-reduced-motion: reduce) {
+            *, *::before, *::after { animation: none !important; transition: none !important; }
+          }
+
           [data-testid="stAppViewContainer"] {
-            background-color: #060913;
+            background-color: #050811;
             background-image:
-              radial-gradient(ellipse 60% 42% at 90% 0%, rgba(56, 189, 248, 0.13), transparent 62%),
-              radial-gradient(ellipse 50% 40% at 8% 98%, rgba(245, 158, 11, 0.10), transparent 60%),
+              radial-gradient(ellipse 55% 40% at 88% 4%, rgba(56, 189, 248, 0.16), transparent 62%),
+              radial-gradient(ellipse 48% 38% at 8% 96%, rgba(245, 158, 11, 0.12), transparent 60%),
               radial-gradient(rgba(148, 163, 184, 0.11) 1px, transparent 1px);
-            background-size: 100% 100%, 100% 100%, 24px 24px;
+            background-size: 130% 130%, 130% 130%, 24px 24px;
             background-attachment: fixed;
+            animation: srvAurora 18s ease-in-out infinite;
           }
           [data-testid="stHeader"] {
             background: rgba(6, 9, 19, 0.65);
@@ -1746,29 +1848,14 @@ def _apply_server_theme():
             max-width: 1380px !important;
           }
 
-          @keyframes srvFadeUp {
-            from { opacity: 0; transform: translateY(10px); }
-            to { opacity: 1; transform: translateY(0); }
-          }
-          @keyframes srvPulse {
-            0%, 100% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.72); transform: scale(1); }
-            50% { box-shadow: 0 0 0 6px rgba(34, 197, 94, 0); transform: scale(1.12); }
-          }
-          @keyframes srvSheen {
-            0% { transform: translateX(-120%); }
-            55%, 100% { transform: translateX(220%); }
-          }
-          @media (prefers-reduced-motion: reduce) {
-            *, *::before, *::after { animation: none !important; transition: none !important; }
-          }
-
-          /* Sidebar Control Rail */
+          /* Sidebar Control Rail (Hide radio dots across all Streamlit builds) */
           [data-testid="stSidebar"] {
             background: linear-gradient(180deg, #0A101F 0%, #050811 100%) !important;
             border-right: 1px solid rgba(148, 163, 184, 0.15) !important;
           }
           [data-testid="stSidebar"] [data-baseweb="radio"] > div:first-child,
-          [data-testid="stSidebar"] div[role="radiogroup"] > label > div:first-of-type {
+          [data-testid="stSidebar"] div[role="radiogroup"] > label > div:has(input),
+          [data-testid="stSidebar"] div[role="radiogroup"] > label > div:first-child {
             display: none !important;
           }
           [data-testid="stSidebar"] div[role="radiogroup"] {
@@ -1780,7 +1867,7 @@ def _apply_server_theme():
             border-radius: 11px !important;
             border: 1px solid transparent !important;
             background: transparent !important;
-            transition: all 0.18s ease;
+            transition: transform 0.2s cubic-bezier(0.16, 1, 0.3, 1), background 0.2s ease, border-color 0.2s ease;
             margin: 0 !important;
           }
           [data-testid="stSidebar"] div[role="radiogroup"] > label p {
@@ -1789,18 +1876,18 @@ def _apply_server_theme():
             color: #94A3B8 !important;
           }
           [data-testid="stSidebar"] div[role="radiogroup"] > label:hover {
-            background: rgba(30, 41, 59, 0.62) !important;
-            border-color: rgba(148, 163, 184, 0.20) !important;
-            transform: translateX(2px);
+            background: rgba(30, 41, 59, 0.65) !important;
+            border-color: rgba(56, 189, 248, 0.28) !important;
+            transform: translateX(4px);
           }
           [data-testid="stSidebar"] div[role="radiogroup"] > label:hover p {
             color: #F8FAFC !important;
           }
           [data-testid="stSidebar"] div[role="radiogroup"] > label:has(input:checked) {
-            background: linear-gradient(90deg, rgba(245, 158, 11, 0.20) 0%, rgba(245, 158, 11, 0.04) 100%) !important;
-            border: 1px solid rgba(245, 158, 11, 0.42) !important;
+            background: linear-gradient(90deg, rgba(245, 158, 11, 0.22) 0%, rgba(56, 189, 248, 0.06) 100%) !important;
+            border: 1px solid rgba(245, 158, 11, 0.45) !important;
             border-left: 3.5px solid #F59E0B !important;
-            box-shadow: 0 4px 18px rgba(245, 158, 11, 0.12);
+            box-shadow: 0 6px 22px rgba(245, 158, 11, 0.16);
           }
           [data-testid="stSidebar"] div[role="radiogroup"] > label:has(input:checked) p {
             color: #FDE68A !important;
@@ -1822,22 +1909,34 @@ def _apply_server_theme():
 
           /* KPI Metric Cards */
           [data-testid="stMetric"] {
-            background: linear-gradient(180deg, rgba(15, 23, 42, 0.90) 0%, rgba(10, 15, 30, 0.92) 100%);
+            position: relative;
+            overflow: hidden;
+            background: linear-gradient(180deg, rgba(15, 23, 42, 0.92) 0%, rgba(9, 14, 28, 0.94) 100%);
             border: 1px solid rgba(148, 163, 184, 0.18);
-            border-top: 2px solid rgba(56, 189, 248, 0.65);
+            border-top: 2px solid rgba(56, 189, 248, 0.72);
             border-radius: 14px;
             padding: 14px 16px !important;
-            box-shadow: 0 10px 28px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.04);
-            animation: srvFadeUp 0.42s cubic-bezier(0.16, 1, 0.3, 1) both;
-            transition: transform 0.22s ease, border-color 0.22s ease, box-shadow 0.22s ease;
+            box-shadow: 0 10px 28px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+            animation: srvFadeUp 0.48s cubic-bezier(0.16, 1, 0.3, 1) both;
+            transition: transform 0.24s cubic-bezier(0.16, 1, 0.3, 1), border-color 0.24s ease, box-shadow 0.24s ease;
+          }
+          [data-testid="stMetric"]::after {
+            content: "";
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 45%;
+            height: 2px;
+            background: linear-gradient(90deg, transparent, #FBBF24, #38BDF8, transparent);
+            animation: srvLaser 4.8s ease-in-out infinite;
           }
           [data-testid="stMetric"]:hover {
-            transform: translateY(-2px);
-            border-color: rgba(56, 189, 248, 0.45);
-            box-shadow: 0 14px 32px rgba(0, 0, 0, 0.45), 0 0 18px rgba(56, 189, 248, 0.12);
+            transform: translateY(-4px) scale(1.015);
+            border-color: rgba(56, 189, 248, 0.55);
+            box-shadow: 0 18px 36px rgba(0, 0, 0, 0.5), 0 0 24px rgba(56, 189, 248, 0.18);
           }
           [data-testid="stMetricLabel"] p {
-            font-size: 11.5px !important;
+            font-size: 11px !important;
             text-transform: uppercase;
             letter-spacing: 0.06em;
             color: #94A3B8 !important;
@@ -1845,7 +1944,7 @@ def _apply_server_theme():
           }
           [data-testid="stMetricValue"] {
             font-family: 'JetBrains Mono', monospace !important;
-            font-size: 1.55rem !important;
+            font-size: 1.48rem !important;
             font-weight: 600 !important;
             color: #F8FAFC !important;
           }
@@ -1859,14 +1958,14 @@ def _apply_server_theme():
             border: 1px solid rgba(148, 163, 184, 0.22) !important;
             border-radius: 10px !important;
             color: #F8FAFC !important;
-            transition: border-color 0.16s ease, box-shadow 0.16s ease;
+            transition: border-color 0.18s ease, box-shadow 0.18s ease;
           }
           [data-testid="stTextInput"] input:focus,
           [data-testid="stDateInput"] input:focus,
           [data-testid="stNumberInput"] input:focus,
           [data-baseweb="select"] > div:focus-within {
             border-color: #F59E0B !important;
-            box-shadow: 0 0 0 2.5px rgba(245, 158, 11, 0.24) !important;
+            box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.24) !important;
           }
           [data-baseweb="popover"] ul {
             background-color: #0F172A !important;
@@ -1885,22 +1984,35 @@ def _apply_server_theme():
             border-radius: 12px !important;
             border: 1px solid rgba(148, 163, 184, 0.20) !important;
             backdrop-filter: blur(8px);
-            animation: srvFadeUp 0.34s cubic-bezier(0.16, 1, 0.3, 1) both;
+            animation: srvFadeUp 0.36s cubic-bezier(0.16, 1, 0.3, 1) both;
           }
 
-          /* Buttons */
+          /* Buttons with glossy sweep */
           button[kind="primary"] {
-            background: linear-gradient(180deg, #FBBF24 0%, #D97706 100%) !important;
+            position: relative;
+            overflow: hidden;
+            background: linear-gradient(135deg, #FBBF24 0%, #F59E0B 50%, #D97706 100%) !important;
             color: #090D16 !important;
             font-weight: 700 !important;
             border: none !important;
             border-radius: 10px !important;
-            box-shadow: 0 6px 20px rgba(245, 158, 11, 0.28) !important;
-            transition: transform 0.14s ease, filter 0.14s ease;
+            box-shadow: 0 6px 22px rgba(245, 158, 11, 0.32) !important;
+            transition: transform 0.16s ease, box-shadow 0.16s ease, filter 0.16s ease;
+          }
+          button[kind="primary"]::after {
+            content: "";
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 40%;
+            height: 100%;
+            background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.45), transparent);
+            animation: srvSheen 4.5s ease-in-out infinite;
           }
           button[kind="primary"]:hover {
-            filter: brightness(1.07);
-            transform: translateY(-1px);
+            filter: brightness(1.08);
+            transform: translateY(-2px);
+            box-shadow: 0 10px 28px rgba(245, 158, 11, 0.48) !important;
           }
           button[kind="secondary"],
           [data-testid="stDownloadButton"] button {
@@ -1909,13 +2021,15 @@ def _apply_server_theme():
             border: 1px solid rgba(148, 163, 184, 0.28) !important;
             border-radius: 10px !important;
             font-weight: 600 !important;
-            transition: all 0.15s ease;
+            transition: all 0.18s ease;
           }
           button[kind="secondary"]:hover,
           [data-testid="stDownloadButton"] button:hover {
-            border-color: #F59E0B !important;
-            color: #FDE68A !important;
+            border-color: #38BDF8 !important;
+            color: #F8FAFC !important;
             background: #17233B !important;
+            transform: translateY(-1px);
+            box-shadow: 0 6px 18px rgba(56, 189, 248, 0.18);
           }
 
           /* Data Tables, Expanders & File Dropzones */
@@ -1926,7 +2040,7 @@ def _apply_server_theme():
             border-radius: 14px !important;
             overflow: hidden;
             box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
-            animation: srvFadeUp 0.46s cubic-bezier(0.16, 1, 0.3, 1) both;
+            animation: srvFadeUp 0.52s cubic-bezier(0.16, 1, 0.3, 1) both;
           }
           [data-testid="stExpander"] {
             background: rgba(15, 23, 42, 0.72) !important;
@@ -1935,8 +2049,13 @@ def _apply_server_theme():
           }
           [data-testid="stFileUploaderDropzone"] {
             background: rgba(11, 18, 34, 0.85) !important;
-            border: 1.5px dashed rgba(56, 189, 248, 0.40) !important;
+            border: 1.5px dashed rgba(56, 189, 248, 0.45) !important;
             border-radius: 14px !important;
+            transition: border-color 0.2s ease, box-shadow 0.2s ease;
+          }
+          [data-testid="stFileUploaderDropzone"]:hover {
+            border-color: #F59E0B !important;
+            box-shadow: 0 0 24px rgba(56, 189, 248, 0.15);
           }
 
           /* Segmented Tabs */
@@ -1952,7 +2071,7 @@ def _apply_server_theme():
             padding: 8px 16px !important;
             color: #94A3B8 !important;
             font-weight: 600 !important;
-            transition: background 0.18s ease, color 0.18s ease;
+            transition: background 0.2s ease, color 0.2s ease;
           }
           [data-baseweb="tab"][aria-selected="true"] {
             background: rgba(245, 158, 11, 0.18) !important;
@@ -1960,8 +2079,12 @@ def _apply_server_theme():
           }
           [data-baseweb="tab-highlight"] { display: none !important; }
 
+          /* Animated Flowing Progress Bar */
           [data-testid="stProgress"] > div > div > div > div {
-            background: linear-gradient(90deg, #F59E0B 0%, #38BDF8 100%) !important;
+            background: linear-gradient(90deg, #F59E0B, #38BDF8, #22C55E, #F59E0B) !important;
+            background-size: 220% 100% !important;
+            animation: srvFlow 3.5s ease infinite !important;
+            box-shadow: 0 0 12px rgba(56, 189, 248, 0.45);
           }
 
           /* Command Header Card */
@@ -1977,18 +2100,28 @@ def _apply_server_theme():
             margin-bottom: 20px;
             border-radius: 16px;
             background: linear-gradient(135deg, rgba(15, 23, 42, 0.96) 0%, rgba(10, 16, 31, 0.95) 100%);
-            border: 1px solid rgba(148, 163, 184, 0.22);
-            box-shadow: 0 16px 38px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.06);
-            animation: srvFadeUp 0.36s cubic-bezier(0.16, 1, 0.3, 1) both;
+            border: 1px solid rgba(56, 189, 248, 0.26);
+            box-shadow: 0 16px 38px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+            animation: srvFadeUp 0.4s cubic-bezier(0.16, 1, 0.3, 1) both;
+          }
+          .srv-topbar::before {
+            content: "";
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 38%;
+            height: 2px;
+            background: linear-gradient(90deg, transparent, #38BDF8, #FBBF24, transparent);
+            animation: srvLaser 4.2s linear infinite;
           }
           .srv-topbar::after {
             content: "";
             position: absolute;
             inset: 0;
-            width: 45%;
-            background: linear-gradient(90deg, transparent, rgba(56, 189, 248, 0.07), transparent);
+            width: 35%;
+            background: linear-gradient(90deg, transparent, rgba(56, 189, 248, 0.08), transparent);
             pointer-events: none;
-            animation: srvSheen 7s ease-in-out infinite;
+            animation: srvSheen 5.5s ease-in-out infinite;
           }
           .srv-kicker {
             display: flex;
@@ -2007,10 +2140,26 @@ def _apply_server_theme():
             height: 8px;
             border-radius: 999px;
             background: #22C55E;
-            box-shadow: 0 0 8px rgba(34, 197, 94, 0.8);
+            box-shadow: 0 0 10px rgba(34, 197, 94, 0.9);
             display: inline-block;
-            animation: srvPulse 2.4s ease-in-out infinite;
+            animation: srvPulse 2.0s ease-in-out infinite;
           }
+          .srv-eq {
+            display: inline-flex;
+            align-items: flex-end;
+            gap: 2.5px;
+            height: 13px;
+            margin-left: 4px;
+          }
+          .srv-eq i {
+            display: block;
+            width: 2.5px;
+            border-radius: 2px;
+            background: #38BDF8;
+            animation: srvEq 1.1s ease-in-out infinite;
+          }
+          .srv-eq i:nth-child(2) { animation-delay: 0.22s; background: #FBBF24; }
+          .srv-eq i:nth-child(3) { animation-delay: 0.44s; background: #22C55E; }
           .srv-title {
             font-size: 24px;
             font-weight: 700;
@@ -2025,17 +2174,18 @@ def _apply_server_theme():
             align-items: center;
           }
           .srv-chip {
-            background: rgba(6, 9, 19, 0.78);
-            border: 1px solid rgba(148, 163, 184, 0.20);
+            background: rgba(6, 9, 19, 0.80);
+            border: 1px solid rgba(148, 163, 184, 0.22);
             border-radius: 11px;
             padding: 8px 14px;
             text-align: right;
             min-width: 92px;
-            transition: transform 0.2s ease, border-color 0.2s ease;
+            transition: transform 0.22s ease, border-color 0.22s ease, box-shadow 0.22s ease;
           }
           .srv-chip:hover {
             transform: translateY(-2px);
-            border-color: rgba(245, 158, 11, 0.45);
+            border-color: rgba(245, 158, 11, 0.55);
+            box-shadow: 0 6px 16px rgba(245, 158, 11, 0.16);
           }
           .srv-chip-lbl {
             font-size: 10px;
@@ -2053,13 +2203,14 @@ def _apply_server_theme():
           }
           .srv-user-card {
             background: rgba(15, 23, 42, 0.88);
-            border: 1px solid rgba(148, 163, 184, 0.20);
+            border: 1px solid rgba(148, 163, 184, 0.22);
             border-radius: 12px;
             padding: 11px 13px;
             margin-bottom: 14px;
             display: flex;
             align-items: center;
             justify-content: space-between;
+            box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
           }
           .srv-badge-admin {
             font-size: 10px;
@@ -2140,7 +2291,7 @@ st.markdown(
     f"""
     <div class="srv-topbar">
       <div>
-        <div class="srv-kicker"><span class="srv-dot"></span> IKK GLASS • DISPATCH &amp; ORDER LEDGER</div>
+        <div class="srv-kicker"><span class="srv-dot"></span> IKK GLASS • DISPATCH &amp; ORDER LEDGER <span class="srv-eq"><i></i><i></i><i></i></span></div>
         <div class="srv-title">{_esc_html(_page_title)}</div>
       </div>
       <div class="srv-stats">
@@ -2323,7 +2474,7 @@ def page_make(db):
             f"{h['customer']}  |  {h['project']}"
             + (f"  |  DNs: {h['dn_no']}" if h.get("dn_no") else "")
         )
-        st.markdown("**Type the quantity next to each item you are sending (you can also edit KG / pc).**")
+        st.markdown("**Type quantity, KG / pc, or Amount / pc for each glass item (or enter Glass Rate / m² above).**")
         order_key = h["order_no"] if doc_id else None
         rem = remaining_for(order_key, items, source_id=ss.get("flow_source_id"))
         kg_map = _kg_per_piece_map(
@@ -2339,10 +2490,16 @@ def page_make(db):
             st.rerun()
         if c2.button("Next ➜", type="primary", disabled=chosen.empty):
             ss.flow_pairs = [
-                (int(r["Item"]), int(r["Qty this DN"]), float(r["KG / pc"]))
+                (
+                    int(r["Item"]),
+                    int(r["Qty this DN"]),
+                    float(r["KG / pc"]),
+                    float(r["Amount / pc"]),
+                )
                 for _, r in chosen.iterrows()
             ]
             ss.pop("flow_d_nw", None)
+            ss.pop("flow_d_amt", None)
             ss.flow_step = 3
             st.rerun()
         return
@@ -2350,10 +2507,12 @@ def page_make(db):
     st.subheader("Delivery details")
     lines = snapshot(items, ss.flow_pairs)
     calc_kg = round(sum(float(l.get("line_kg") or 0) for l in lines), 2)
-    d = details_form("flow_d", h, default_kg=calc_kg)
-    st_m1, st_m2 = st.columns(2)
+    calc_amt = round(sum(float(l.get("line_amount") or 0) for l in lines), 2)
+    d = details_form("flow_d", h, default_kg=calc_kg, default_amt=calc_amt)
+    st_m1, st_m2, st_m3 = st.columns(3)
     st_m1.metric("Total pieces", sum(l["qty"] for l in lines))
     st_m2.metric("Calculated weight (KG)", f"{calc_kg:,.2f}")
+    st_m3.metric(f"Total amount ({d['currency']})", f"{calc_amt:,.2f}")
     saved_no = ss.get("flow_saved")
     by_txt = ss.get("auth_user", {}).get("name", "")
     b1, b2 = st.columns(2)
@@ -2787,6 +2946,11 @@ def page_advices():
                     "Truck": r["truck"],
                     "Pieces": sum(int(l["qty"]) for l in r["lines"]),
                     "Weight (KG)": r.get("net_weight") or round(sum(float(l.get("line_kg") or 0) for l in r["lines"]), 2) or "",
+                    "Amount": (
+                        f"{r.get('currency', 'SAR')} {r['total_amount']}"
+                        if r.get("total_amount")
+                        else (round(sum(float(l.get("line_amount") or 0) for l in r["lines"]), 2) or "")
+                    ),
                     "By": _advice_by_text(r),
                 }
                 for r in shown
@@ -2866,6 +3030,11 @@ def page_advices():
         for l in rec["lines"]
         if l.get("kg_per_pc") is not None
     }
+    preset_amt = {
+        int(l["item_no"]): float(l["amount_per_pc"])
+        for l in rec["lines"]
+        if l.get("amount_per_pc") is not None
+    }
     chosen = qty_grid(
         key + "_g",
         items,
@@ -2873,11 +3042,17 @@ def page_advices():
         preset={l["item_no"]: int(l["qty"]) for l in rec["lines"]},
         kg_map=kg_map,
         preset_kg=preset_kg,
+        preset_amt=preset_amt,
     )
     lines = snapshot(
         items,
         [
-            (int(r["Item"]), int(r["Qty this DN"]), float(r["KG / pc"]))
+            (
+                int(r["Item"]),
+                int(r["Qty this DN"]),
+                float(r["KG / pc"]),
+                float(r["Amount / pc"]),
+            )
             for _, r in chosen.iterrows()
         ],
     )
