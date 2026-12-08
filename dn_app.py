@@ -5,9 +5,9 @@ import io
 import json
 import os
 import re
-import secrets
+import shutil
 import zipfile
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 import pdfplumber
@@ -68,7 +68,9 @@ AUTH_FILE = os.path.join(HERE, "auth_config.json")
 DA_COUNTER_FILE = os.path.join(HERE, "da_counter.json")
 DA_START_NO = 20000644
 os.makedirs(ORDERS_DIR, exist_ok=True)
-os.makedirs(ADVICES_DIR, exist_ok=True)
+TRASH_DIR = os.path.join(HERE, "trash")
+TRASH_DAYS = 30
+os.makedirs(TRASH_DIR, exist_ok=True)
 
 FOOT_H = 78.3
 PW, PH = letter
@@ -1022,36 +1024,36 @@ def find_docs(number):
     return hits
 
 
-def delete_source_from_order(order_no: str, source_id: str):
-    full = get_full_merged_doc(order_no)
-    if not full:
-        return
-    remaining = [s for s in full.get("sources", []) if s.get("source_id") != source_id]
-    pdf_path = os.path.join(ORDERS_DIR, f"{source_id}.pdf")
-    if os.path.exists(pdf_path):
-        os.remove(pdf_path)
-    ord_path = os.path.join(ORDERS_DIR, f"ORD_{order_no}.json")
-    if not remaining:
-        if os.path.exists(ord_path):
-            os.remove(ord_path)
-        return
-    merged = _merge_sources(order_no, remaining)
-    with open(ord_path, "w", encoding="utf-8") as fh:
-        json.dump(merged, fh, ensure_ascii=False, indent=1)
+# def delete_source_from_order(order_no: str, source_id: str):
+#     full = get_full_merged_doc(order_no)
+#     if not full:
+#         return
+#     remaining = [s for s in full.get("sources", []) if s.get("source_id") != source_id]
+#     pdf_path = os.path.join(ORDERS_DIR, f"{source_id}.pdf")
+#     if os.path.exists(pdf_path):
+#         os.remove(pdf_path)
+#     ord_path = os.path.join(ORDERS_DIR, f"ORD_{order_no}.json")
+#     if not remaining:
+#         if os.path.exists(ord_path):
+#             os.remove(ord_path)
+#         return
+#     merged = _merge_sources(order_no, remaining)
+#     with open(ord_path, "w", encoding="utf-8") as fh:
+#         json.dump(merged, fh, ensure_ascii=False, indent=1)
 
 
-def delete_doc(doc_id):
-    order_no = doc_id.replace("ORD_", "", 1)
-    full = get_full_merged_doc(order_no)
-    if full:
-        for s in full.get("sources", []):
-            p = os.path.join(ORDERS_DIR, f"{s['source_id']}.pdf")
-            if os.path.exists(p):
-                os.remove(p)
-    ord_path = os.path.join(ORDERS_DIR, f"{doc_id}.json")
-    if os.path.exists(ord_path):
-        os.remove(ord_path)
-# ---------------------------------------------------------------- delivery advices
+# def delete_doc(doc_id):
+#     order_no = doc_id.replace("ORD_", "", 1)
+#     full = get_full_merged_doc(order_no)
+#     if full:
+#         for s in full.get("sources", []):
+#             p = os.path.join(ORDERS_DIR, f"{s['source_id']}.pdf")
+#             if os.path.exists(p):
+#                 os.remove(p)
+#     ord_path = os.path.join(ORDERS_DIR, f"{doc_id}.json")
+#     if os.path.exists(ord_path):
+#         os.remove(ord_path)
+# # ---------------------------------------------------------------- delivery advices
 def adv_path(no):
     return os.path.join(ADVICES_DIR, f"DA_{no}.json")
 
@@ -1107,8 +1109,9 @@ def save_advice(rec, old_no=None):
 
 
 def delete_advice(no):
-    if os.path.exists(adv_path(no)):
-        os.remove(adv_path(no))
+    p = adv_path(no)
+    if os.path.exists(p):
+        _trash_put("advice", f"Delivery Advice {no}", [(p, "advices")])
 
 
 def delivered_map(exclude=None):
@@ -1522,6 +1525,7 @@ ALL_ADMIN_PAGES = [
     "4. Saved Delivery Advices",
     "5. Backup",
     "6. Users & Passwords",
+    "7. Recently Deleted",
 ]
 USER_PAGES = [
     "1. Make Delivery Advice (from database)",
@@ -2311,5 +2315,7 @@ elif page == "5. Backup" and is_admin:
     page_backup()
 elif page == "6. Users & Passwords" and is_admin:
     page_users()
+elif page == "7. Recently Deleted" and is_admin:
+    page_trash()
 else:
     st.error("Admin access required.")
