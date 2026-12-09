@@ -73,6 +73,8 @@ os.makedirs(ADVICES_DIR, exist_ok=True)
 TRASH_DIR = os.path.join(HERE, "trash")
 TRASH_DAYS = 30
 os.makedirs(TRASH_DIR, exist_ok=True)
+SIGNED_DNS_DIR = os.path.join(HERE, "signed_dns")
+os.makedirs(SIGNED_DNS_DIR, exist_ok=True)
 
 FOOT_H = 78.3
 PW, PH = letter
@@ -1536,7 +1538,6 @@ def _price_per_piece_map(order_no, items, header_vat=None):
             if apc > 0:
                 apc_map[ino] = round(apc, 4)
     return apc_map, rate_map, vat_pct
-
 def order_financials(order_no, its, dm):
     """Returns (subtotal_ex_vat, vat_pct, vat_sar, total_inc_vat, delivered_inc_vat, available_inc_vat)."""
     apc_map, _rate_map, vat_pct = _price_per_piece_map(order_no, its)
@@ -2291,7 +2292,7 @@ def _apply_server_theme():
             background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.45), transparent);
             animation: srvSheen 4.5s ease-in-out infinite;
           }
-          button[kind="primary"]:hover {
+button[kind="primary"]:hover {
             filter: brightness(1.08);
             transform: translateY(-2px);
             box-shadow: 0 10px 28px rgba(245, 158, 11, 0.48) !important;
@@ -2548,12 +2549,14 @@ ALL_ADMIN_PAGES = [
     "5. Backup",
     "6. Users & Passwords",
     "7. Recently Deleted",
+    "8. Signed Delivery Notes",
 ]
 USER_PAGES = [
     "1. Make Delivery Advice (from database)",
     "2. Quick Delivery Advice (upload PDF)",
     "3. Orders Database",
     "4. Saved Delivery Advices",
+    "8. Signed Delivery Notes",
 ]
 PAGES = ALL_ADMIN_PAGES if is_admin else USER_PAGES
 
@@ -3058,8 +3061,6 @@ def upload_ui():
             ss.flash_err = "Skipped: " + "; ".join(errors)
         if saved_count or errors:
             st.rerun()
-
-
 def page_database():
     st.subheader("Orders Database")
     idx = load_index()
@@ -3609,11 +3610,11 @@ def page_backup():
     )
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        for folder in (ORDERS_DIR, ADVICES_DIR):
+        for folder in (ORDERS_DIR, ADVICES_DIR, SIGNED_DNS_DIR):
             for f in os.listdir(folder):
                 z.write(os.path.join(folder, f), os.path.join(os.path.basename(folder), f))
     st.download_button(
-        "📥 Download backup (orders + delivery advices)",
+        "📥 Download backup (orders + delivery advices + signed DNs)",
         buf.getvalue(),
         file_name=f"delivery_advice_backup_{date.today():%Y%m%d}.zip",
         mime="application/zip",
@@ -3626,9 +3627,14 @@ def page_backup():
         with zipfile.ZipFile(io.BytesIO(up.getvalue())) as z:
             for name in z.namelist():
                 parts = name.replace("\\", "/").split("/")
-                if len(parts) == 2 and parts[0] in ("orders", "advices") and parts[1]:
+                if len(parts) == 2 and parts[0] in ("orders", "advices", "signed_dns") and parts[1]:
+                    dest_dir = (
+                        ORDERS_DIR
+                        if parts[0] == "orders"
+                        else (SIGNED_DNS_DIR if parts[0] == "signed_dns" else ADVICES_DIR)
+                    )
                     target = os.path.join(
-                        ORDERS_DIR if parts[0] == "orders" else ADVICES_DIR,
+                        dest_dir,
                         os.path.basename(parts[1]),
                     )
                     with open(target, "wb") as f:
@@ -3794,8 +3800,6 @@ def delete_doc(doc_id):
             files.append((os.path.join(ORDERS_DIR, f"{s['source_id']}.pdf"), "orders"))
     files.append((os.path.join(ORDERS_DIR, f"{doc_id}.json"), "orders"))
     _trash_put("order", label, files)
-
-
 # ---------------------------------------------------------------- 7: recently deleted (Admin Only)
 def purge_trash():
     cutoff = datetime.now() - timedelta(days=TRASH_DAYS)
@@ -3847,14 +3851,14 @@ def restore_trash(folder_name):
             shutil.move(os.path.join(folder, f["name"]), os.path.join(ORDERS_DIR, f["name"]))
     else:
         for f in m["files"]:
-            tdir = ORDERS_DIR if f["target"] == "orders" else ADVICES_DIR
+            tdir = ORDERS_DIR if f["target"] == "orders" else (SIGNED_DNS_DIR if f["target"] == "signed_dns" else ADVICES_DIR)
             if os.path.exists(os.path.join(tdir, f["name"])):
                 return False, (
                     f"Cannot restore: {f['name']} already exists now. "
                     "Delete the new one first, then restore."
                 )
         for f in m["files"]:
-            tdir = ORDERS_DIR if f["target"] == "orders" else ADVICES_DIR
+            tdir = ORDERS_DIR if f["target"] == "orders" else (SIGNED_DNS_DIR if f["target"] == "signed_dns" else ADVICES_DIR)
             shutil.move(os.path.join(folder, f["name"]), os.path.join(tdir, f["name"]))
     shutil.rmtree(folder, ignore_errors=True)
     return True, f"Restored: {m['label']}"
@@ -3868,7 +3872,7 @@ def page_trash():
     if not items:
         st.info("Nothing deleted recently.")
         return
-    kind_txt = {"order": "Order", "source": "Delivery Note", "advice": "Delivery Advice"}
+    kind_txt = {"order": "Order", "source": "Delivery Note", "advice": "Delivery Advice", "signed_dn": "Signed Delivery Note"}
     for m in items:
         c1, c2, c3 = st.columns([5, 1.6, 1.8])
         c1.markdown(
@@ -3884,6 +3888,624 @@ def page_trash():
             shutil.rmtree(os.path.join(TRASH_DIR, m["folder"]), ignore_errors=True)
             ss.flash = f"{m['label']} permanently deleted."
             st.rerun()
+
+
+# ---------------------------------------------------------------- 8: signed delivery notes
+def _sdn_meta_path(dn_no: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9_-]", "", str(dn_no).strip())
+    return os.path.join(SIGNED_DNS_DIR, f"SDN_{clean}.json")
+
+
+def _sdn_pdf_path(dn_no: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9_-]", "", str(dn_no).strip())
+    return os.path.join(SIGNED_DNS_DIR, f"SDN_{clean}.pdf")
+
+
+def load_signed_dns():
+    rows = []
+    if not os.path.exists(SIGNED_DNS_DIR):
+        return rows
+    for fn in sorted(os.listdir(SIGNED_DNS_DIR)):
+        if fn.startswith("SDN_") and fn.endswith(".json"):
+            p = os.path.join(SIGNED_DNS_DIR, fn)
+            try:
+                with open(p, "r", encoding="utf-8") as fh:
+                    d = json.load(fh)
+                dn_no = str(d.get("dn_no", "")).strip()
+                pdf_p = _sdn_pdf_path(dn_no)
+                if dn_no and os.path.exists(pdf_p):
+                    d["pdf_path"] = pdf_p
+                    d["meta_path"] = p
+                    rows.append(d)
+            except Exception:
+                pass
+    return sorted(rows, key=lambda r: (r.get("uploaded_at", ""), r.get("dn_no", "")), reverse=True)
+
+
+def delete_signed_dn(dn_no: str):
+    clean = re.sub(r"[^A-Za-z0-9_-]", "", str(dn_no).strip())
+    _trash_put(
+        "signed_dn",
+        f"Signed Delivery Note {clean}",
+        [
+            (_sdn_pdf_path(clean), "signed_dns"),
+            (_sdn_meta_path(clean), "signed_dns"),
+        ],
+    )
+
+
+def _split_pdf_pages(blob: bytes, page_indices: list) -> bytes:
+    """Extract 0-based page_indices from blob into a standalone PDF."""
+    indices = [int(i) for i in page_indices]
+    if not indices:
+        return b""
+    # 1) Try pypdf if installed
+    try:
+        from pypdf import PdfReader, PdfWriter
+
+        reader = PdfReader(io.BytesIO(blob))
+        writer = PdfWriter()
+        for idx in indices:
+            if 0 <= idx < len(reader.pages):
+                writer.add_page(reader.pages[idx])
+        out = io.BytesIO()
+        writer.write(out)
+        return out.getvalue()
+    except Exception:
+        pass
+    # 2) Try pypdfium2 (bundled with pdfplumber) for fast lossless PDF splitting
+    try:
+        import pypdfium2 as pdfium
+
+        src_doc = pdfium.PdfDocument(blob)
+        dst_doc = pdfium.PdfDocument.new()
+        valid = [i for i in indices if 0 <= i < len(src_doc)]
+        dst_doc.import_pages(src_doc, pages=valid)
+        out = io.BytesIO()
+        dst_doc.save(out)
+        dst_doc.close()
+        src_doc.close()
+        return out.getvalue()
+    except Exception:
+        pass
+    # 3) Raster fallback via pdfplumber + reportlab
+    out = io.BytesIO()
+    c = rl_canvas.Canvas(out)
+    with pdfplumber.open(io.BytesIO(blob)) as pdf:
+        for idx in indices:
+            if not (0 <= idx < len(pdf.pages)):
+                continue
+            pg = pdf.pages[idx]
+            pw_pt = float(pg.width or 595.0)
+            ph_pt = float(pg.height or 842.0)
+            c.setPageSize((pw_pt, ph_pt))
+            im = pg.to_image(resolution=150).original.convert("RGB")
+            c.drawImage(ImageReader(im), 0, 0, width=pw_pt, height=ph_pt)
+            c.showPage()
+    c.save()
+    return out.getvalue()
+
+
+def _normalize_ocr_digits(raw: str) -> str:
+    tbl = str.maketrans({"O": "0", "o": "0", "I": "1", "l": "1", "|": "1", "S": "5", "s": "5", "B": "8"})
+    return raw.translate(tbl)
+
+
+def _extract_page_dn_info(page) -> dict:
+    txt = page.extract_text() or ""
+    if not txt.strip():
+        try:
+            import pytesseract
+
+            im = page.to_image(resolution=180).original
+            txt = pytesseract.image_to_string(im) or ""
+        except Exception:
+            pass
+
+    dn_no = ""
+    m_dn = re.search(
+        r"(?:DELIVERY\s*NOTE\s*(?:Nr\.?|No\.?|#)|DN\s*(?:Nr\.?|No\.?|#))\s*[:.]?\s*([0-9OoIl|SsB\s]{6,12})",
+        txt,
+        re.IGNORECASE,
+    )
+    if m_dn:
+        cleaned = re.sub(r"\s+", "", _normalize_ocr_digits(m_dn.group(1)))
+        m17 = re.search(r"(17\d{6})", cleaned)
+        if m17:
+            dn_no = m17.group(1)
+        elif cleaned.isdigit() and len(cleaned) >= 6:
+            dn_no = cleaned[:8]
+
+    if not dn_no:
+        m_any = re.search(r"\b(17\s*\d{2}\s*\d{4})\b", txt)
+        if m_any:
+            dn_no = re.sub(r"\s+", "", m_any.group(1))
+
+    pi_no = ""
+    m_pi = re.search(r"\bPI\s*#?\s*([0-9]{6,10})\b", txt, re.IGNORECASE)
+    if m_pi:
+        pi_no = m_pi.group(1)
+
+    dn_date = ""
+    m_dt = re.search(r"\bDate\s*:\s*([0-9]{1,2}[./-][0-9]{1,2}[./-][0-9]{2,4})", txt, re.IGNORECASE)
+    if m_dt:
+        dn_date = m_dt.group(1)
+
+    customer = ""
+    m_cust = re.search(
+        r"Customer\s*:\s*[\r\n]+([^\r\n]+)",
+        txt,
+        re.IGNORECASE,
+    )
+    if not m_cust:
+        m_cust = re.search(r"Customer\s*:\s*([^\r\n]+)", txt, re.IGNORECASE)
+    if m_cust:
+        cand = m_cust.group(1).strip()
+        if cand and not cand.lower().startswith("p.o.box"):
+            customer = cand
+
+    project = ""
+    m_proj = re.search(r"Project\s*:\s*([^\r\n]+)", txt, re.IGNORECASE)
+    if m_proj:
+        project = m_proj.group(1).strip()
+
+    printed_page = None
+    m_pg = re.search(r"\bPage\s+(\d+)\b", txt, re.IGNORECASE)
+    if m_pg:
+        try:
+            printed_page = int(m_pg.group(1))
+        except Exception:
+            printed_page = None
+
+    return {
+        "dn_no": dn_no,
+        "pi_no": pi_no,
+        "dn_date": dn_date,
+        "customer": customer,
+        "project": project,
+        "printed_page": printed_page,
+        "has_text": bool(txt.strip()),
+    }
+
+
+def _scan_merged_signed_pdf(blob: bytes, filename: str, progress_cb=None):
+    rows = []
+    last_dn = ""
+    with pdfplumber.open(io.BytesIO(blob)) as pdf:
+        total = len(pdf.pages)
+        for idx, page in enumerate(pdf.pages):
+            info = _extract_page_dn_info(page)
+            detected_dn = info["dn_no"]
+            carried = False
+            if detected_dn:
+                last_dn = detected_dn
+            elif last_dn and not info["has_text"]:
+                detected_dn = ""
+            elif last_dn and info["printed_page"] and info["printed_page"] > 1:
+                detected_dn = last_dn
+                carried = True
+
+            status = "Text OK" if info["has_text"] else "Image Scan (enter DN #)"
+            if carried and detected_dn:
+                status = f"Continuation ({detected_dn})"
+            elif info["has_text"] and not detected_dn:
+                status = "DN # not found (enter manually)"
+
+            rows.append(
+                {
+                    "Source PDF": filename,
+                    "PDF Page": idx + 1,
+                    "DN #": detected_dn,
+                    "Printed Pg": str(info["printed_page"] or ""),
+                    "Date": info["dn_date"],
+                    "PI #": info["pi_no"],
+                    "Customer": info["customer"],
+                    "Project": info["project"],
+                    "Scan Status": status,
+                }
+            )
+            if progress_cb and ((idx + 1) % 5 == 0 or idx + 1 == total):
+                progress_cb((idx + 1) / max(total, 1), idx + 1, total)
+    return rows
+
+
+def _format_page_ranges(pages_1based: list) -> str:
+    nums = sorted(set(int(p) for p in pages_1based))
+    if not nums:
+        return "-"
+    ranges = []
+    s = e = nums[0]
+    for p in nums[1:]:
+        if p == e + 1:
+            e = p
+        else:
+            ranges.append(f"{s}-{e}" if s != e else f"{s}")
+            s = e = p
+    ranges.append(f"{s}-{e}" if s != e else f"{s}")
+    joined = ", ".join(ranges)
+    return f"{joined} ({len(nums)}p)"
+
+
+def _render_pdf_preview_images(pdf_bytes: bytes, max_pages: int = 10, resolution: int = 140):
+    imgs = []
+    total_pages = 0
+    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+        total_pages = len(pdf.pages)
+        for p in pdf.pages[:max_pages]:
+            imgs.append((p.page_number, p.to_image(resolution=resolution).original))
+    return imgs, total_pages
+
+
+def page_signed_dns():
+    st.subheader("Signed Delivery Notes")
+    st.caption(
+        "Upload merged customer-signed Delivery Note PDFs (1 to 200+ pages). "
+        "Each Delivery Note is split and saved as its own separate PDF for instant search and download."
+        if is_admin
+        else "Search any Delivery Note number (e.g. 17068876) to read it on screen or download its signed PDF."
+    )
+
+    if is_admin:
+        existing_cnt = len(load_signed_dns())
+        with st.expander(
+            "➕ Upload & Split Signed Delivery Note PDFs (Admin Only)",
+            expanded=(existing_cnt == 0),
+        ):
+            ups = st.file_uploader(
+                "Upload merged signed Delivery Note PDF(s)",
+                type=["pdf"],
+                accept_multiple_files=True,
+                key="sdn_uploader",
+            )
+            if ups:
+                sig = tuple((u.name, len(u.getvalue())) for u in ups)
+                if ss.get("sdn_scan_sig") != sig:
+                    all_rows = []
+                    blobs = {}
+                    bar = st.progress(0.0, text="Scanning uploaded PDFs...")
+                    for u_idx, u in enumerate(ups):
+                        blob = u.getvalue()
+                        blobs[u.name] = blob
+
+                        def _cb(frac, cur_p, tot_p, fname=u.name, uidx=u_idx, tot_u=len(ups)):
+                            overall = (uidx + frac) / max(tot_u, 1)
+                            bar.progress(
+                                min(overall, 1.0),
+                                text=f"Scanning {fname}: page {cur_p}/{tot_p}...",
+                            )
+
+                        all_rows.extend(_scan_merged_signed_pdf(blob, u.name, progress_cb=_cb))
+                    bar.empty()
+                    ss.sdn_scan_sig = sig
+                    ss.sdn_scan_blobs = blobs
+                    ss.sdn_scan_df = pd.DataFrame(all_rows)
+
+                scan_df = ss.get("sdn_scan_df")
+                blobs = ss.get("sdn_scan_blobs", {})
+                if scan_df is not None and not scan_df.empty:
+                    unassigned = int((scan_df["DN #"].astype(str).str.strip() == "").sum())
+                    detected_dns = scan_df["DN #"].astype(str).str.strip()
+                    uniq_dns = sorted(set(d for d in detected_dns if d))
+                    m1, m2, m3 = st.columns(3)
+                    m1.metric("Uploaded PDFs", len(blobs))
+                    m2.metric("Total Pages", len(scan_df))
+                    m3.metric("Detected Unique DNs", len(uniq_dns))
+
+                    if unassigned:
+                        st.warning(
+                            f"{unassigned} page(s) did not have readable OCR text or a detected DN #. "
+                            "You can inspect pages below and type their DN # directly in the **DN #** column "
+                            "(pages with the same DN # merge automatically into one PDF)."
+                        )
+
+                    edited_df = st.data_editor(
+                        scan_df,
+                        use_container_width=True,
+                        hide_index=True,
+                        key="sdn_scan_editor",
+                        column_config={
+                            "Source PDF": st.column_config.TextColumn(disabled=True),
+                            "PDF Page": st.column_config.NumberColumn(disabled=True, width="small"),
+                            "DN #": st.column_config.TextColumn(
+                                help="Delivery Note number (pages with the same DN # will be combined into one separate PDF)",
+                            ),
+                            "Printed Pg": st.column_config.TextColumn(disabled=True, width="small"),
+                            "Scan Status": st.column_config.TextColumn(disabled=True),
+                        },
+                    )
+
+                    with st.expander("👁 Preview a page from the uploaded PDF (helpful for image scans)", expanded=False):
+                        pc1, pc2 = st.columns([2, 1])
+                        src_pick = pc1.selectbox("PDF file", list(blobs.keys()), key="sdn_prev_src")
+                        max_p = len(scan_df[scan_df["Source PDF"] == src_pick])
+                        pg_pick = int(
+                            pc2.number_input(
+                                "Page #",
+                                min_value=1,
+                                max_value=max(max_p, 1),
+                                value=1,
+                                step=1,
+                                key="sdn_prev_pg",
+                            )
+                        )
+                        try:
+                            with pdfplumber.open(io.BytesIO(blobs[src_pick])) as pdf_p:
+                                im = pdf_p.pages[pg_pick - 1].to_image(resolution=140).original
+                                st.image(im, caption=f"{src_pick} — Page {pg_pick}", use_container_width=True)
+                        except Exception as ex:
+                            st.error(f"Could not render preview: {ex}")
+
+                    overwrite_mode = st.radio(
+                        "If a DN # already exists on the server:",
+                        ["Replace existing Signed DN PDF", "Skip already saved DN #"],
+                        horizontal=True,
+                        key="sdn_dup_mode",
+                    )
+
+                    if st.button("✂️ Split & Save Each Delivery Note Separately", type="primary"):
+                        grouped = {}
+                        for _, row in edited_df.iterrows():
+                            dn_clean = re.sub(r"[^A-Za-z0-9_-]", "", str(row.get("DN #", "")).strip())
+                            if not dn_clean:
+                                continue
+                            grouped.setdefault(dn_clean, []).append(row.to_dict())
+
+                        if not grouped:
+                            st.error("No DN numbers entered or detected. Fill at least one DN # above.")
+                        else:
+                            db_by_dn = {}
+                            for ord_row in load_index():
+                                for d_str in re.split(r"[,\s]+", str(ord_row.get("dn_no", ""))):
+                                    d_clean = re.sub(r"[^0-9A-Za-z_-]", "", d_str.strip())
+                                    if d_clean:
+                                        db_by_dn[d_clean] = ord_row
+
+                            saved_cnt = 0
+                            skipped_cnt = 0
+                            save_bar = st.progress(0.0, text="Splitting PDFs...")
+                            dn_keys = list(grouped.keys())
+                            for i, dn_key in enumerate(dn_keys):
+                                out_pdf_p = _sdn_pdf_path(dn_key)
+                                out_meta_p = _sdn_meta_path(dn_key)
+                                if overwrite_mode.startswith("Skip") and os.path.exists(out_pdf_p):
+                                    skipped_cnt += 1
+                                    continue
+
+                                rows_for_dn = grouped[dn_key]
+                                by_src = {}
+                                for r in rows_for_dn:
+                                    by_src.setdefault(r["Source PDF"], []).append(int(r["PDF Page"]) - 1)
+
+                                part_pdfs = []
+                                for s_name, p_idxs in by_src.items():
+                                    s_blob = blobs.get(s_name)
+                                    if s_blob:
+                                        part_pdfs.append((s_name, p_idxs, _split_pdf_pages(s_blob, p_idxs)))
+
+                                if len(part_pdfs) == 1:
+                                    final_pdf = part_pdfs[0][2]
+                                else:
+                                    final_pdf = b""
+                                    try:
+                                        from pypdf import PdfReader, PdfWriter
+
+                                        w = PdfWriter()
+                                        for _, _, pbytes in part_pdfs:
+                                            rd = PdfReader(io.BytesIO(pbytes))
+                                            for pg in rd.pages:
+                                                w.add_page(pg)
+                                        buf_m = io.BytesIO()
+                                        w.write(buf_m)
+                                        final_pdf = buf_m.getvalue()
+                                    except Exception:
+                                        try:
+                                            import pypdfium2 as pdfium
+
+                                            dst = pdfium.PdfDocument.new()
+                                            for _, _, pbytes in part_pdfs:
+                                                sd = pdfium.PdfDocument(pbytes)
+                                                dst.import_pages(sd)
+                                                sd.close()
+                                            buf_m = io.BytesIO()
+                                            dst.save(buf_m)
+                                            dst.close()
+                                            final_pdf = buf_m.getvalue()
+                                        except Exception:
+                                            final_pdf = part_pdfs[0][2]
+
+                                if not final_pdf:
+                                    continue
+
+                                ord_hit = db_by_dn.get(dn_key, {})
+                                customer = next((str(r.get("Customer", "")).strip() for r in rows_for_dn if str(r.get("Customer", "")).strip()), "") or ord_hit.get("customer", "")
+                                project = next((str(r.get("Project", "")).strip() for r in rows_for_dn if str(r.get("Project", "")).strip()), "") or ord_hit.get("project", "")
+                                pi_no = next((str(r.get("PI #", "")).strip() for r in rows_for_dn if str(r.get("PI #", "")).strip()), "") or ord_hit.get("pi_no", "")
+                                dn_date = next((str(r.get("Date", "")).strip() for r in rows_for_dn if str(r.get("Date", "")).strip()), "") or ord_hit.get("dn_date", "")
+                                order_no = ord_hit.get("order_no", "")
+
+                                src_desc = ", ".join(
+                                    f"{sn} [{_format_page_ranges([idx + 1 for idx in idxs])}]"
+                                    for sn, idxs, _ in part_pdfs
+                                )
+                                meta = {
+                                    "dn_no": dn_key,
+                                    "order_no": order_no,
+                                    "pi_no": pi_no,
+                                    "dn_date": dn_date,
+                                    "customer": customer,
+                                    "project": project,
+                                    "page_count": sum(len(idxs) for _, idxs, _ in part_pdfs),
+                                    "source_file": src_desc,
+                                    "uploaded_at": datetime.now().isoformat(timespec="seconds"),
+                                    "uploaded_by": ss.get("auth_user", {}).get("name", ""),
+                                }
+                                with open(out_pdf_p, "wb") as fh:
+                                    fh.write(final_pdf)
+                                with open(out_meta_p, "w", encoding="utf-8") as fh:
+                                    json.dump(meta, fh, ensure_ascii=False, indent=1)
+                                saved_cnt += 1
+                                save_bar.progress((i + 1) / len(dn_keys), text=f"Saved DN {dn_key} ({i + 1}/{len(dn_keys)})...")
+                            save_bar.empty()
+                            for k in ("sdn_scan_sig", "sdn_scan_blobs", "sdn_scan_df"):
+                                ss.pop(k, None)
+                            msg = f"Saved {saved_cnt} separate Signed Delivery Note PDF(s) to the server."
+                            if skipped_cnt:
+                                msg += f" ({skipped_cnt} existing DN(s) skipped.)"
+                            ss.flash = msg
+                            st.rerun()
+
+    items = load_signed_dns()
+    if not items:
+        st.info(
+            "No signed delivery notes saved yet. Upload a merged PDF above."
+            if is_admin
+            else "No signed delivery notes are available yet."
+        )
+        return
+
+    tot_pages = sum(int(r.get("page_count") or 0) for r in items)
+    uniq_custs = len(set(r.get("customer", "").strip() for r in items if r.get("customer", "").strip()))
+    latest_dt = max((r.get("uploaded_at", "")[:10] for r in items), default="-")
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Signed Delivery Notes", f"{len(items):,}")
+    k2.metric("Total Signed Pages", f"{tot_pages:,}")
+    k3.metric("Customers", f"{uniq_custs:,}")
+    k4.metric("Last Updated", latest_dt or "-")
+
+    q = st.text_input(
+        "🔍 Search Delivery Note # (auto-finds separated PDF)",
+        placeholder="e.g. 17068876, or Order #, PI #, Customer, Project, Date...",
+        key="sdn_search_q",
+    ).strip()
+
+    q_low = q.lower()
+    if not q_low:
+        filtered = items
+    else:
+        tokens = [t for t in re.split(r"[,;\s]+", q_low) if t]
+        dn_set_tokens = set(tokens)
+        exact_multi = [r for r in items if str(r.get("dn_no", "")).lower() in dn_set_tokens]
+        if len(tokens) > 1 and exact_multi:
+            filtered = exact_multi
+        else:
+            filtered = [
+                r
+                for r in items
+                if all(
+                    t
+                    in " ".join(
+                        [
+                            str(r.get("dn_no", "")),
+                            str(r.get("order_no", "")),
+                            str(r.get("pi_no", "")),
+                            str(r.get("dn_date", "")),
+                            str(r.get("customer", "")),
+                            str(r.get("project", "")),
+                            str(r.get("source_file", "")),
+                        ]
+                    ).lower()
+                    for t in tokens
+                )
+            ]
+
+    if not filtered:
+        st.warning(f"No signed Delivery Note matched '{q}'.")
+        return
+
+    exact_hit = next((r for r in filtered if str(r.get("dn_no", "")).lower() == q_low), None)
+    pick_item = exact_hit or (filtered[0] if len(filtered) == 1 else None)
+
+    if len(filtered) > 1 and exact_hit is None:
+        labels = {
+            r["dn_no"]: f"DN {r['dn_no']} | {r.get('dn_date') or '-'} | {r.get('customer') or '-'} ({r.get('page_count', 1)}p)"
+            for r in filtered
+        }
+        chosen_dn = st.selectbox(
+            "Select a Delivery Note to read or download its separate PDF",
+            list(labels.keys()),
+            format_func=lambda k: labels[k],
+            key="sdn_pick_dn",
+        )
+        pick_item = next((r for r in filtered if r["dn_no"] == chosen_dn), filtered[0])
+
+    if pick_item:
+        dn_id = pick_item["dn_no"]
+        with open(pick_item["pdf_path"], "rb") as fh:
+            pdf_bytes = fh.read()
+        st.success(
+            f"**Signed DN {dn_id}** — {pick_item.get('customer') or '-'} | "
+            f"Project: {pick_item.get('project') or '-'} | "
+            f"Order: {pick_item.get('order_no') or '-'} | "
+            f"PI: {pick_item.get('pi_no') or '-'} | "
+            f"Date: {pick_item.get('dn_date') or '-'} | "
+            f"{pick_item.get('page_count', 1)} page(s)"
+        )
+        dc1, dc2 = st.columns([2, 2])
+        dc1.download_button(
+            f"📥 Download Signed DN {dn_id}.pdf",
+            pdf_bytes,
+            file_name=f"Signed_DN_{dn_id}.pdf",
+            mime="application/pdf",
+            type="primary",
+            use_container_width=True,
+            key=f"sdn_dl_{dn_id}",
+        )
+        if len(filtered) > 1:
+            zip_buf = io.BytesIO()
+            with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                for r in filtered:
+                    if os.path.exists(r["pdf_path"]):
+                        zf.write(r["pdf_path"], f"Signed_DN_{r['dn_no']}.pdf")
+            dc2.download_button(
+                f"📦 Download All {len(filtered)} Listed PDFs (.zip)",
+                zip_buf.getvalue(),
+                file_name=f"signed_dns_{date.today():%Y%m%d}.zip",
+                mime="application/zip",
+                use_container_width=True,
+                key="sdn_dl_zip",
+            )
+
+        with st.expander(f"👁 Read / Preview Signed DN {dn_id} ({pick_item.get('page_count', 1)} page(s))", expanded=bool(q)):
+            try:
+                imgs, tot_p = _render_pdf_preview_images(pdf_bytes, max_pages=15, resolution=140)
+                for pnum, im in imgs:
+                    st.image(im, caption=f"Signed DN {dn_id} — Page {pnum} of {tot_p}", use_container_width=True)
+                if tot_p > len(imgs):
+                    st.info(f"Showing first {len(imgs)} of {tot_p} pages. Download the PDF above to view all pages.")
+            except Exception as ex:
+                st.warning(f"Preview unavailable ({ex}). Please use the Download button above.")
+
+        if is_admin:
+            with st.expander(f"🗑 Delete Signed DN {dn_id} (Admin Only)"):
+                st.caption("Moves this signed Delivery Note PDF to 7. Recently Deleted.")
+                if st.checkbox(f"Yes, delete Signed DN {dn_id}", key=f"sdn_del_chk_{dn_id}") and st.button(
+                    "Delete",
+                    key=f"sdn_del_btn_{dn_id}",
+                ):
+                    delete_signed_dn(dn_id)
+                    ss.flash = f"Signed DN {dn_id} moved to Recently Deleted."
+                    st.rerun()
+
+    st.divider()
+    st.markdown("**📋 Signed Delivery Notes Overview**")
+    ov_df = pd.DataFrame(
+        [
+            {
+                "DN #": r.get("dn_no", ""),
+                "DN Date": r.get("dn_date", "") or "-",
+                "Order #": r.get("order_no", "") or "-",
+                "PI #": r.get("pi_no", "") or "-",
+                "Customer": r.get("customer", "") or "-",
+                "Project": r.get("project", "") or "-",
+                "Pages": int(r.get("page_count") or 1),
+                "Source Scan": r.get("source_file", "") or "-",
+                "Uploaded By": r.get("uploaded_by", "") or "-",
+                "Uploaded At": (r.get("uploaded_at", "") or "")[:16].replace("T", " "),
+            }
+            for r in filtered
+        ]
+    )
+    st.dataframe(ov_df, use_container_width=True, hide_index=True)
 
 
 # =====================================================================
@@ -3903,6 +4525,7 @@ elif page == "6. Users & Passwords" and is_admin:
     page_users()
 elif page == "7. Recently Deleted" and is_admin:
     page_trash()
+elif page == "8. Signed Delivery Notes":
+    page_signed_dns()
 else:
     st.error("Admin access required.")
-
