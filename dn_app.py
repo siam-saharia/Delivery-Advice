@@ -2052,8 +2052,8 @@ def _apply_server_theme():
           }
           #MainMenu, footer, [data-testid="stDecoration"] { display: none !important; }
 
-          .block-container {
-            padding-top: 2.1rem !important;
+.block-container {
+            padding-top: 3.4rem !important;
             padding-bottom: 3rem !important;
             max-width: 1380px !important;
           }
@@ -2063,15 +2063,15 @@ def _apply_server_theme():
             background: linear-gradient(180deg, #0A101F 0%, #050811 100%) !important;
             border-right: 1px solid rgba(148, 163, 184, 0.15) !important;
           }
-          [data-testid="stSidebar"] div[role="radiogroup"] label > div:first-of-type:not(:has(p)),
-          [data-testid="stSidebar"] [data-baseweb="radio"] > div:first-of-type:not(:has(p)) {
+          [data-testid="stSidebar"] [data-testid="stRadio"] label > div:first-of-type,
+          [data-testid="stSidebar"] div[role="radiogroup"] label > div:first-of-type {
             display: none !important;
           }
           [data-testid="stSidebar"] div[role="radiogroup"] {
-            gap: 5px !important;
+            gap: 6px !important;
           }
-          [data-testid="stSidebar"] div[role="radiogroup"] > label {
-            width: 100%;
+          [data-testid="stSidebar"] [data-testid="stRadio"] label {
+            width: 100% !important;
             padding: 10px 13px !important;
             border-radius: 11px !important;
             border: 1px solid transparent !important;
@@ -2079,26 +2079,26 @@ def _apply_server_theme():
             transition: transform 0.2s cubic-bezier(0.16, 1, 0.3, 1), background 0.2s ease, border-color 0.2s ease;
             margin: 0 !important;
           }
-          [data-testid="stSidebar"] div[role="radiogroup"] > label p {
+          [data-testid="stSidebar"] [data-testid="stRadio"] label p {
             font-size: 13.5px !important;
             font-weight: 500 !important;
             color: #94A3B8 !important;
           }
-          [data-testid="stSidebar"] div[role="radiogroup"] > label:hover {
+          [data-testid="stSidebar"] [data-testid="stRadio"] label:hover {
             background: rgba(30, 41, 59, 0.65) !important;
             border-color: rgba(56, 189, 248, 0.28) !important;
             transform: translateX(4px);
           }
-          [data-testid="stSidebar"] div[role="radiogroup"] > label:hover p {
+          [data-testid="stSidebar"] [data-testid="stRadio"] label:hover p {
             color: #F8FAFC !important;
           }
-          [data-testid="stSidebar"] div[role="radiogroup"] > label:has(input:checked) {
+          [data-testid="stSidebar"] [data-testid="stRadio"] label:has(input:checked) {
             background: linear-gradient(90deg, rgba(245, 158, 11, 0.22) 0%, rgba(56, 189, 248, 0.06) 100%) !important;
             border: 1px solid rgba(245, 158, 11, 0.45) !important;
             border-left: 3.5px solid #F59E0B !important;
             box-shadow: 0 6px 22px rgba(245, 158, 11, 0.16);
           }
-          [data-testid="stSidebar"] div[role="radiogroup"] > label:has(input:checked) p {
+          [data-testid="stSidebar"] [data-testid="stRadio"] label:has(input:checked) p {
             color: #FDE68A !important;
             font-weight: 600 !important;
           }
@@ -3118,8 +3118,8 @@ def page_database():
     else:
         st.info("No matching orders found for this search / filter.")
 
-    tab_orders, tab_items, tab_manage = st.tabs(
-        ["📋 Orders Overview", "📦 Items Breakdown", "🗑 Remove / Delete"]
+    tab_orders, tab_items, tab_prices, tab_manage = st.tabs(
+        ["📋 Orders Overview", "📦 Items Breakdown", "💰 Edit Prices", "🗑 Remove / Delete"]
     )
 
     with tab_orders:
@@ -3181,7 +3181,107 @@ def page_database():
             )
         else:
             st.info("No items to display.")
-
+    with tab_prices:
+        labels_price = {
+            r["doc_id"]: f"{r['order_no']} | DNs: {r['dn_no'] or '-'} | {r['customer']}"
+            for r in docs
+        }
+        if not labels_price:
+            st.info("No order available.")
+        else:
+            p_doc = st.selectbox(
+                "Select Order to set / update SAR prices",
+                list(labels_price),
+                format_func=lambda k: labels_price[k],
+                key="price_ord_pick",
+            )
+            p_ord_no = p_doc.replace("ORD_", "", 1)
+            full_p = get_full_merged_doc(p_ord_no)
+            if full_p:
+                p_items = full_p.get("items", [])
+                apc_p, rate_p, vat_p = _price_per_piece_map(
+                    p_ord_no, p_items, full_p.get("header", {}).get("vat_pct")
+                )
+                pc1, pc2 = st.columns([1.2, 2.8])
+                new_vat = pc1.number_input(
+                    "Saudi VAT %",
+                    min_value=0.0,
+                    max_value=100.0,
+                    value=float(vat_p),
+                    step=0.5,
+                    key=f"vat_{p_ord_no}",
+                )
+                pc2.caption(
+                    "Enter **SAR / m²** for each item (or upload the **Order Confirmation `120...` PDF** above to auto-fill all prices & 15% VAT)."
+                )
+                p_rows = []
+                for it in p_items:
+                    ino = int(it["item_no"])
+                    sqm_pc = round((int(it["width"]) * int(it["height"])) / 1_000_000, 4)
+                    psqm = float(rate_p.get(ino, 0.0) or 0)
+                    p_rows.append(
+                        {
+                            "Item": ino,
+                            "Ref": it.get("ref", ""),
+                            "Size (W x H)": f"{it['width']} x {it['height']}",
+                            "Qty": int(it.get("order_qty", 0)),
+                            "m² / pc": sqm_pc,
+                            "SAR / m²": round(psqm, 2),
+                        }
+                    )
+                edited_p = st.data_editor(
+                    pd.DataFrame(p_rows),
+                    hide_index=True,
+                    use_container_width=True,
+                    disabled=["Item", "Ref", "Size (W x H)", "Qty", "m² / pc"],
+                    column_config={
+                        "SAR / m²": st.column_config.NumberColumn(
+                            "SAR / m²", min_value=0.0, step=5.0, format="%.2f"
+                        ),
+                    },
+                    key=f"price_ed_{p_ord_no}",
+                )
+                if st.button("Save Order Prices", type="primary", key=f"save_price_{p_ord_no}"):
+                    rate_by_item = {
+                        int(row["Item"]): float(row["SAR / m²"] or 0.0)
+                        for _, row in edited_p.iterrows()
+                    }
+                    srcs = full_p.get("sources", [])
+                    for s in srcs:
+                        sub_s = 0.0
+                        for sit in s.get("items", []):
+                            ino = int(sit["item_no"])
+                            psqm = float(rate_by_item.get(ino, 0.0))
+                            sqm_pc = (int(sit["width"]) * int(sit["height"])) / 1_000_000
+                            apc_val = round(sqm_pc * psqm, 4)
+                            lamt = round(apc_val * int(sit.get("order_qty", 0)), 2)
+                            sit["price_sqm"] = round(psqm, 2)
+                            sit["amount_per_pc"] = apc_val
+                            sit["line_amount"] = lamt
+                            sub_s += lamt
+                        s["vat_pct"] = float(new_vat)
+                        s["subtotal_sar"] = round(sub_s, 2)
+                        s["vat_amount_sar"] = round(sub_s * (float(new_vat) / 100.0), 2)
+                        s["total_amount_sar"] = round(s["subtotal_sar"] + s["vat_amount_sar"], 2)
+                    manual_its = None
+                    if full_p.get("manual_override"):
+                        manual_its = []
+                        for it in p_items:
+                            it_copy = dict(it)
+                            ino = int(it_copy["item_no"])
+                            psqm = float(rate_by_item.get(ino, 0.0))
+                            sqm_pc = (int(it_copy["width"]) * int(it_copy["height"])) / 1_000_000
+                            apc_val = round(sqm_pc * psqm, 4)
+                            it_copy["price_sqm"] = round(psqm, 2)
+                            it_copy["amount_per_pc"] = apc_val
+                            it_copy["line_amount"] = round(apc_val * int(it_copy.get("order_qty", 0)), 2)
+                            manual_its.append(it_copy)
+                    merged_p = _merge_sources(p_ord_no, srcs, manual_items=manual_its)
+                    merged_p["header"]["vat_pct"] = float(new_vat)
+                    with open(os.path.join(ORDERS_DIR, f"ORD_{p_ord_no}.json"), "w", encoding="utf-8") as fh:
+                        json.dump(merged_p, fh, ensure_ascii=False, indent=1)
+                    ss.flash = f"Saved SAR prices for Order {p_ord_no} (VAT {new_vat:g}%)."
+                    st.rerun()
     with tab_manage:
         labels_all = {
             r["doc_id"]: f"{r['order_no']} | DNs: {r['dn_no'] or '-'} | {r['customer']}"
