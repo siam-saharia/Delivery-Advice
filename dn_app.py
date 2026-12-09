@@ -1351,41 +1351,91 @@ def _source_remaining_map(order_no: str, sources: list, exclude=None):
     return active_sources, rem
 
 
-def order_sqm_kg(order_no, its, dm):
-    """Returns (total_sqm, available_sqm, available_kg) for one merged order."""
-    tot_sqm = sum(i["width"] * i["height"] / 1_000_000 * i["order_qty"] for i in its)
-    avail_sqm = sum(
-        i["width"] * i["height"] / 1_000_000
-        * max(0, i["order_qty"] - dm.get((order_no, i["item_no"]), {}).get("qty", 0))
-        for i in its
-    )
-    avail_kg = 0.0
-    full = get_full_merged_doc(order_no)
-    if full:
-        active, rem_map = _source_remaining_map(order_no, full.get("sources", []))
-        for s in active:
-            kg = _source_weight_kg(s)
-            if kg <= 0:
-                continue
-            items_s = s.get("items", [])
-            tot_s_sqm = sum(
-                (int(it["width"]) * int(it["height"]) / 1_000_000) * int(it.get("order_qty", 0))
-                for it in items_s
+def _estimate_ikk_kg_per_pc(description: str, width: int, height: int) -> float:
+    """Calculate exact glass weight/pc: sqm * sum(glass pane thicknesses mm) * 2.5 kg."""
+    sqm = (int(width or 0) * int(height or 0)) / 1_000_000.0
+    if sqm <= 0:
+        return 0.0
+    lami_map = {6.38: 6.0, 8.76: 8.0, 10.76: 10.0, 12.76: 12.0, 13.52: 12.0, 17.52: 16.0, 21.52: 20.0}
+    glass_mm = 0.0
+    for raw_line in str(description or "").splitlines():
+        lu = raw_line.upper()
+        if any(
+            k in lu
+            for k in (
+                "SPACER", "PVB", "SGP", "EVA", "INTERLAYER", "FOIL", "ARGON", "KRYPTON",
+                "DELETION", "SILICONE", "SEALANT", "DEPTH", "CHANNEL", "WARM EDGE",
+                "SWISSPACER", "GAP", "CAVITY", "BITE", "DOWSIL",
             )
-            s_rem = rem_map.get(s["source_id"], {})
-            if tot_s_sqm > 0:
-                rem_s_sqm = sum(
-                    (int(it["width"]) * int(it["height"]) / 1_000_000)
-                    * max(0, s_rem.get(int(it["item_no"]), 0))
-                    for it in items_s
-                )
-                avail_kg += kg * (rem_s_sqm / tot_s_sqm)
+        ) or re.search(r"\bAIR\b", lu):
+            continue
+        found = False
+        for m in re.finditer(r"\b(\d+(?:\.\d+)?)\s*mm\b", raw_line, re.I):
+            val = float(m.group(1))
+            if round(val, 2) in lami_map:
+                glass_mm += lami_map[round(val, 2)]
+                found = True
+            elif val in (3, 4, 5, 6, 8, 10, 12, 15, 19):
+                glass_mm += val
+                found = True
+        if not found:
+            mc = re.search(
+                r"(?:CUSTOM\s+LAMI|LAMI(?:NATED)?)\D{0,12}(\d+(?:\.\d+)?)\s*\+\s*[\d.]+\s*\+\s*(\d+(?:\.\d+)?)",
+                lu,
+            )
+            if mc:
+                glass_mm += float(mc.group(1)) + float(mc.group(2))
+    if glass_mm <= 0:
+        return 0.0
+    return round(sqm * (glass_mm * 2.5), 2)
+
+
+def _kg_per_piece_map(order_no, items, source_id=None, header_kg=0.0):
+    """Returns {item_no: weight_per_piece_kg} from glass thickness (mm * 2.5 kg/m2) with PDF weight fallback."""
+    out = {}
+    for it in items or []:
+        ino = int(it["item_no"])
+        desc = it.get("description", "")
+        k_est = _estimate_ikk_kg_per_pc(desc, it.get("width", 0), it.get("height", 0))
+        is_shape = any(k in desc.upper() for k in ("SHAPE", "TRAPEZOID", "QUADRANGLE", "TRIANGLE"))
+        if k_est > 0 and not is_shape:
+            out[ino] = round(k_est, 3)
+
+    if len(out) == len(items or []):
+        return out
+
+    total_kg = float(header_kg or 0)
+    calc_items = items
+    if total_kg <= 0 and order_no:
+        full = get_full_merged_doc(order_no)
+        if full:
+            sources = full.get("sources", [])
+            if source_id:
+                src = next((s for s in sources if s.get("source_id") == source_id), None)
+                if src:
+                    total_kg = _source_weight_kg(src)
+                    calc_items = src.get("items", []) or items
             else:
-                tot_qty = sum(int(it.get("order_qty", 0)) for it in items_s)
-                rem_qty = sum(max(0, s_rem.get(int(it["item_no"]), 0)) for it in items_s)
-                if tot_qty > 0:
-                    avail_kg += kg * (rem_qty / tot_qty)
-    return tot_sqm, avail_sqm, avail_kg
+                dn_sources = [s for s in sources if s.get("doc_type") == "Delivery Note" or s.get("dn_no")]
+                active = dn_sources if dn_sources else sources[-1:]
+                total_kg = sum(_source_weight_kg(s) for s in active)
+    if total_kg > 0 and calc_items:
+        tot_sqm = sum(
+            (int(it["width"]) * int(it["height"]) / 1_000_000) * int(it.get("order_qty", 0))
+            for it in calc_items
+        )
+        tot_qty = sum(int(it.get("order_qty", 0)) for it in calc_items)
+        for it in calc_items:
+            ino = int(it["item_no"])
+            if ino not in out:
+                if tot_sqm > 0:
+                    pc_sqm = int(it["width"]) * int(it["height"]) / 1_000_000
+                    out[ino] = round(total_kg * (pc_sqm / tot_sqm), 3)
+                elif tot_qty > 0:
+                    out[ino] = round(total_kg / tot_qty, 3)
+    for it in items or []:
+        out.setdefault(int(it["item_no"]), 0.0)
+    return out
 
 
 def _extract_source_price_maps(sources: list):
