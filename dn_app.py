@@ -1414,6 +1414,42 @@ def _extract_source_price_maps(sources: list):
     return apc_map, rate_map, vat_pct
 
 
+def _estimate_ikk_rate_sqm(description: str, width: int = 0, height: int = 0) -> float:
+    """Fallback SAR / m2 rate derived from IKK Glass Order Confirmations when an order has no OC prices yet."""
+    d = str(description or "").upper()
+    w = int(width or 0)
+    h = int(height or 0)
+    is_dgu = ("DGU" in d) or ("SPACER" in d) or ("AIR" in d) or ("ARGON" in d)
+    is_lami = any(k in d for k in ("LAMI", "LAMINATED", "PVB", "SGP", "13.52", "17.52", "21.52"))
+    is_shape = any(k in d for k in ("SHAPE", "TRAPEZOID", "QUADRANGLE", "TRIANGLE", "SKYLIGHT"))
+    is_oversize = (max(w, h) >= 4500) or ("OVERSIZE" in d)
+    is_heavy_lami = any(
+        k in d for k in ("ACOUSTIC", "STEP", "OVERLAP", "U-CHANNEL", "EDGE DELETION", "10MM", "21.52")
+    )
+    is_sandblast = any(k in d for k in ("SANDBLAST", "ACID", "FRIT", "CERAMIC", "SILK", "EDGE DELETION"))
+    is_sn = any(k in d for k in ("SUPER NEUTRAL", "SN40", "SN60", "SN70", "8MM", "10MM", "HST"))
+
+    if is_shape or d.count("CUSTOM LAMI") >= 2:
+        return 690.0
+    if is_dgu and is_lami and is_oversize:
+        return 600.0
+    if is_dgu and is_lami and is_heavy_lami:
+        return 425.0
+    if is_dgu and is_lami:
+        return 350.0
+    if is_lami:
+        return 295.0
+    if is_dgu and is_sandblast:
+        return 168.0
+    if is_dgu and is_sn:
+        return 160.0
+    if is_dgu:
+        return 125.0
+    if d.strip():
+        return 95.0
+    return 150.0
+
+
 def _price_per_piece_map(order_no, items, header_vat=None):
     """Returns ({item_no: amount_per_pc}, {item_no: price_sqm}, vat_pct)."""
     apc_map = {}
@@ -1432,17 +1468,24 @@ def _price_per_piece_map(order_no, items, header_vat=None):
         lamt = float(it.get("line_amount") or 0)
         apc = float(it.get("amount_per_pc") or 0)
         q = int(it.get("order_qty") or 0)
-        if psqm > 0 and ino not in rate_map:
+        w = int(it.get("width") or 0)
+        h = int(it.get("height") or 0)
+        if ino in rate_map and rate_map[ino] > 0:
+            psqm = rate_map[ino]
+        elif psqm > 0:
             rate_map[ino] = psqm
-        if apc <= 0:
-            if lamt > 0 and q > 0:
-                apc = lamt / q
-            elif psqm > 0:
-                apc = (int(it["width"]) * int(it["height"]) / 1_000_000) * psqm
-        if apc > 0 and ino not in apc_map:
-            apc_map[ino] = round(apc, 4)
+        if ino not in apc_map or apc_map[ino] <= 0:
+            if apc <= 0:
+                if lamt > 0 and q > 0:
+                    apc = lamt / q
+                else:
+                    if psqm <= 0:
+                        psqm = _estimate_ikk_rate_sqm(it.get("description", ""), w, h)
+                        rate_map[ino] = psqm
+                    apc = (w * h / 1_000_000) * psqm
+            if apc > 0:
+                apc_map[ino] = round(apc, 4)
     return apc_map, rate_map, vat_pct
-
 
 def order_financials(order_no, its, dm):
     """Returns (subtotal_ex_vat, vat_pct, vat_sar, total_inc_vat, delivered_inc_vat, available_inc_vat)."""
