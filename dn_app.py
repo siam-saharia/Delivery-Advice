@@ -2552,6 +2552,7 @@ ALL_ADMIN_PAGES = [
 USER_PAGES = [
     "1. Make Delivery Advice (from database)",
     "2. Quick Delivery Advice (upload PDF)",
+    "3. Orders Database",
     "4. Saved Delivery Advices",
 ]
 PAGES = ALL_ADMIN_PAGES if is_admin else USER_PAGES
@@ -3062,10 +3063,11 @@ def upload_ui():
 def page_database():
     st.subheader("Orders Database")
     idx = load_index()
-    with st.expander("➕ Upload orders / delivery notes (PDF)", expanded=not idx):
-        upload_ui()
+    if is_admin:
+        with st.expander("➕ Upload orders / delivery notes (PDF)", expanded=not idx):
+            upload_ui()
     if not idx:
-        st.info("The database is empty. Upload your first order above.")
+        st.info("The database is empty. Upload your first order above." if is_admin else "The database is empty.")
         return
 
     dm = delivered_map()
@@ -3191,9 +3193,12 @@ def page_database():
     else:
         st.info("No matching orders found for this search / filter.")
 
-    tab_orders, tab_items, tab_prices, tab_manage = st.tabs(
-        ["📋 Orders Overview", "📦 Items Breakdown", "💰 Edit Prices", "🗑 Remove / Delete"]
-    )
+    if is_admin:
+        tab_orders, tab_items, tab_prices, tab_manage = st.tabs(
+            ["📋 Orders Overview", "📦 Items Breakdown", "💰 Edit Prices", "🗑 Remove / Delete"]
+        )
+    else:
+        (tab_orders,) = st.tabs(["📋 Orders Overview"])
 
     with tab_orders:
         if summary:
@@ -3221,7 +3226,8 @@ def page_database():
             )
         else:
             st.info("No orders to display.")
-
+    if not is_admin:
+        return
     with tab_items:
         labels_filt = {
             r["doc_id"]: f"{r['order_no']} | DNs: {r['dn_no'] or '-'} | {r['customer']}"
@@ -3887,7 +3893,7 @@ if page == "1. Make Delivery Advice (from database)":
     page_make(True)
 elif page == "2. Quick Delivery Advice (upload PDF)":
     page_make(False)
-elif page == "3. Orders Database" and is_admin:
+elif page == "3. Orders Database":
     page_database()
 elif page == "4. Saved Delivery Advices":
     page_advices()
