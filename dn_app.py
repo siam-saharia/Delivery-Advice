@@ -4176,20 +4176,18 @@ def _extract_page_dn_info(page, ocr_engine=None) -> dict:
     if ocr_engine:
         try:
             hdr_crop = page.crop((0, 0, page.width, page.height * 0.45))
-            hdr_im = hdr_crop.to_image(resolution=220).original
+            hdr_im = hdr_crop.to_image(resolution=160).original
             ocr_txt = _run_ocr_on_image(hdr_im, ocr_engine)
             parsed_ocr = _parse_dn_fields_from_text(ocr_txt)
             if parsed_ocr["dn_no"] or parsed_ocr["da_no"]:
                 return parsed_ocr
-            full_im = page.to_image(resolution=180).original
-            for angle in (0, 180, 90, 270):
-                test_im = full_im if angle == 0 else full_im.rotate(angle, expand=True)
-                ocr_full = _run_ocr_on_image(test_im, ocr_engine)
-                parsed_full = _parse_dn_fields_from_text(ocr_full)
-                if parsed_full["dn_no"] or parsed_full["da_no"]:
-                    return parsed_full
-                if angle == 0 and parsed_full["has_text"] and not parsed["has_text"]:
-                    parsed = parsed_full
+            if parsed_ocr["has_text"] and not parsed["has_text"]:
+                parsed = parsed_ocr
+            bot_crop = page.crop((0, page.height * 0.55, page.width, page.height))
+            bot_im = bot_crop.to_image(resolution=150).original.rotate(180, expand=True)
+            parsed_180 = _parse_dn_fields_from_text(_run_ocr_on_image(bot_im, ocr_engine))
+            if parsed_180["dn_no"] or parsed_180["da_no"]:
+                return parsed_180
         except Exception:
             pass
 
