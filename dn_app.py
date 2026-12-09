@@ -2063,10 +2063,10 @@ def _apply_server_theme():
             background: linear-gradient(180deg, #0A101F 0%, #050811 100%) !important;
             border-right: 1px solid rgba(148, 163, 184, 0.15) !important;
           }
-          [data-testid="stSidebar"] [data-testid="stRadio"] label > div:first-of-type,
-          [data-testid="stSidebar"] div[role="radiogroup"] label > div:first-of-type {
-            display: none !important;
-          }
+          # [data-testid="stSidebar"] [data-testid="stRadio"] label > div:first-of-type,
+          # [data-testid="stSidebar"] div[role="radiogroup"] label > div:first-of-type {
+          #   display: none !important;
+          # }
           [data-testid="stSidebar"] div[role="radiogroup"] {
             gap: 6px !important;
           }
