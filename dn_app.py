@@ -3890,14 +3890,14 @@ def page_trash():
             st.rerun()
 
 
-# ---------------------------------------------------------------- 8: signed delivery notes
-def _sdn_meta_path(dn_no: str) -> str:
-    clean = re.sub(r"[^A-Za-z0-9_-]", "", str(dn_no).strip())
+# ---------------------------------------------------------------- 8: signed delivery notes & advices
+def _sdn_meta_path(doc_key: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9_-]", "", str(doc_key).strip())
     return os.path.join(SIGNED_DNS_DIR, f"SDN_{clean}.json")
 
 
-def _sdn_pdf_path(dn_no: str) -> str:
-    clean = re.sub(r"[^A-Za-z0-9_-]", "", str(dn_no).strip())
+def _sdn_pdf_path(doc_key: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9_-]", "", str(doc_key).strip())
     return os.path.join(SIGNED_DNS_DIR, f"SDN_{clean}.pdf")
 
 
@@ -3911,22 +3911,30 @@ def load_signed_dns():
             try:
                 with open(p, "r", encoding="utf-8") as fh:
                     d = json.load(fh)
-                dn_no = str(d.get("dn_no", "")).strip()
-                pdf_p = _sdn_pdf_path(dn_no)
-                if dn_no and os.path.exists(pdf_p):
+                doc_key = str(d.get("doc_key") or d.get("dn_no") or d.get("da_no") or "").strip()
+                if not doc_key:
+                    doc_key = fn[4:-5]
+                pdf_p = _sdn_pdf_path(doc_key)
+                if doc_key and os.path.exists(pdf_p):
+                    d["doc_key"] = doc_key
                     d["pdf_path"] = pdf_p
                     d["meta_path"] = p
                     rows.append(d)
             except Exception:
                 pass
-    return sorted(rows, key=lambda r: (r.get("uploaded_at", ""), r.get("dn_no", "")), reverse=True)
+    return sorted(
+        rows,
+        key=lambda r: (r.get("uploaded_at", ""), r.get("dn_no", ""), r.get("da_no", "")),
+        reverse=True,
+    )
 
 
-def delete_signed_dn(dn_no: str):
-    clean = re.sub(r"[^A-Za-z0-9_-]", "", str(dn_no).strip())
+def delete_signed_dn(doc_key: str, display_label: str = ""):
+    clean = re.sub(r"[^A-Za-z0-9_-]", "", str(doc_key).strip())
+    lbl = display_label or f"Signed Document {clean}"
     _trash_put(
         "signed_dn",
-        f"Signed Delivery Note {clean}",
+        lbl,
         [
             (_sdn_pdf_path(clean), "signed_dns"),
             (_sdn_meta_path(clean), "signed_dns"),
@@ -3987,39 +3995,120 @@ def _split_pdf_pages(blob: bytes, page_indices: list) -> bytes:
 
 
 def _normalize_ocr_digits(raw: str) -> str:
-    tbl = str.maketrans({"O": "0", "o": "0", "I": "1", "l": "1", "|": "1", "S": "5", "s": "5", "B": "8"})
+    tbl = str.maketrans(
+        {
+            "O": "0",
+            "o": "0",
+            "D": "0",
+            "I": "1",
+            "l": "1",
+            "|": "1",
+            "i": "1",
+            "S": "5",
+            "s": "5",
+            "B": "8",
+            "Z": "2",
+            "z": "2",
+        }
+    )
     return raw.translate(tbl)
 
 
-def _extract_page_dn_info(page) -> dict:
-    txt = page.extract_text() or ""
-    if not txt.strip():
-        try:
-            import pytesseract
+def _get_ocr_engine():
+    """Return ('tesseract', '') or ('rapidocr', '') or (None, reason)."""
+    try:
+        import pytesseract
 
-            im = page.to_image(resolution=180).original
-            txt = pytesseract.image_to_string(im) or ""
-        except Exception:
-            pass
+        pytesseract.get_tesseract_version()
+        return "tesseract", ""
+    except Exception:
+        pass
+    try:
+        from rapidocr_onnxruntime import RapidOCR  # noqa: F401
 
+        return "rapidocr", ""
+    except Exception:
+        pass
+    return (
+        None,
+        "OCR is not installed on the server. Add tesseract-ocr to packages.txt and pytesseract to requirements.txt.",
+    )
+
+
+def _run_ocr_on_image(im, engine: str) -> str:
+    try:
+        from PIL import ImageOps
+
+        gray = ImageOps.autocontrast(im.convert("L"))
+    except Exception:
+        gray = im
+    if engine == "tesseract":
+        import pytesseract
+
+        return pytesseract.image_to_string(gray, config="--psm 6") or ""
+    if engine == "rapidocr":
+        import numpy as np
+        from rapidocr_onnxruntime import RapidOCR
+
+        ocr_inst = ss.get("_rapidocr_inst")
+        if ocr_inst is None:
+            ocr_inst = RapidOCR()
+            ss["_rapidocr_inst"] = ocr_inst
+        res, _ = ocr_inst(np.array(gray.convert("RGB")))
+        if res:
+            return "\n".join(str(item[1]) for item in res if len(item) >= 2)
+    return ""
+
+
+def _parse_dn_fields_from_text(txt: str) -> dict:
     dn_no = ""
+    da_no = ""
+    is_da = bool(re.search(r"DELIVERY\s*ADVICE", txt, re.IGNORECASE))
+
     m_dn = re.search(
-        r"(?:DELIVERY\s*NOTE\s*(?:Nr\.?|No\.?|#)|DN\s*(?:Nr\.?|No\.?|#))\s*[:.]?\s*([0-9OoIl|SsB\s]{6,12})",
+        r"(?:DELIVERY\s*NOTE\s*(?:N[ro]\.?,?|#)?|D\.?\s*N\.?\s*(?:N[ro]\.?,?|#))[:.;,\s]*([0-9OoDdIl|iSsBZz -]{6,12})",
         txt,
         re.IGNORECASE,
     )
     if m_dn:
-        cleaned = re.sub(r"\s+", "", _normalize_ocr_digits(m_dn.group(1)))
+        cleaned = re.sub(r"[\s-]+", "", _normalize_ocr_digits(m_dn.group(1)))
         m17 = re.search(r"(17\d{6})", cleaned)
         if m17:
             dn_no = m17.group(1)
-        elif cleaned.isdigit() and len(cleaned) >= 6:
-            dn_no = cleaned[:8]
 
     if not dn_no:
         m_any = re.search(r"\b(17\s*\d{2}\s*\d{4})\b", txt)
         if m_any:
             dn_no = re.sub(r"\s+", "", m_any.group(1))
+
+    m_da = re.search(
+        r"(?:DELIVERY\s*ADVICE|DA\s*(?:No\.?|Nr\.?|#))[:.;,#\s]*([0-9OoDdIl|iSsBZz -]{6,12})",
+        txt,
+        re.IGNORECASE,
+    )
+    if m_da:
+        cleaned_da = re.sub(r"[\s-]+", "", _normalize_ocr_digits(m_da.group(1)))
+        m200 = re.search(r"(200\d{5})", cleaned_da)
+        if m200:
+            da_no = m200.group(1)
+
+    if not da_no:
+        m_200 = re.search(r"\b(200\s*\d{5})\b", _normalize_ocr_digits(txt))
+        if m_200:
+            da_no = re.sub(r"\s+", "", m_200.group(1))
+
+    order_no = ""
+    m_ord = re.search(
+        r"(?:IKK\s*order\s*No\.?|Order\s*Nr\.?)\s*[:.;]?\s*([0-9OoIl|]{8})",
+        txt,
+        re.IGNORECASE,
+    )
+    if m_ord:
+        order_no = _normalize_ocr_digits(m_ord.group(1))
+    if not order_no:
+        m_120 = re.search(r"\b(120\d{5})\b", txt)
+        if m_120:
+            order_no = m_120.group(1)
 
     pi_no = ""
     m_pi = re.search(r"\bPI\s*#?\s*([0-9]{6,10})\b", txt, re.IGNORECASE)
@@ -4027,27 +4116,29 @@ def _extract_page_dn_info(page) -> dict:
         pi_no = m_pi.group(1)
 
     dn_date = ""
-    m_dt = re.search(r"\bDate\s*:\s*([0-9]{1,2}[./-][0-9]{1,2}[./-][0-9]{2,4})", txt, re.IGNORECASE)
+    m_dt = re.search(
+        r"\b(?:Delivery\s*Date|Date)\s*:\s*([0-9]{1,2}[./-][0-9A-Za-z]{1,3}[./-][0-9]{2,4})",
+        txt,
+        re.IGNORECASE,
+    )
     if m_dt:
         dn_date = m_dt.group(1)
 
     customer = ""
-    m_cust = re.search(
-        r"Customer\s*:\s*[\r\n]+([^\r\n]+)",
-        txt,
-        re.IGNORECASE,
-    )
+    m_cust = re.search(r"Customer\s*:\s*[\r\n]+([^\r\n]+)", txt, re.IGNORECASE)
     if not m_cust:
         m_cust = re.search(r"Customer\s*:\s*([^\r\n]+)", txt, re.IGNORECASE)
     if m_cust:
         cand = m_cust.group(1).strip()
+        cand = re.split(r"\s+IKK\s+order\s+No", cand, flags=re.IGNORECASE)[0].strip()
         if cand and not cand.lower().startswith("p.o.box"):
             customer = cand
 
     project = ""
     m_proj = re.search(r"Project\s*:\s*([^\r\n]+)", txt, re.IGNORECASE)
     if m_proj:
-        project = m_proj.group(1).strip()
+        cand_p = re.split(r"\s+Reference\s*:", m_proj.group(1), flags=re.IGNORECASE)[0].strip()
+        project = cand_p
 
     printed_page = None
     m_pg = re.search(r"\bPage\s+(\d+)\b", txt, re.IGNORECASE)
@@ -4057,8 +4148,16 @@ def _extract_page_dn_info(page) -> dict:
         except Exception:
             printed_page = None
 
+    doc_kind = (
+        "Delivery Advice (200...)"
+        if (da_no or is_da)
+        else ("Delivery Note (170...)" if dn_no else "Image Scan")
+    )
     return {
+        "doc_kind": doc_kind,
         "dn_no": dn_no,
+        "da_no": da_no,
+        "order_no": order_no,
         "pi_no": pi_no,
         "dn_date": dn_date,
         "customer": customer,
@@ -4068,45 +4167,234 @@ def _extract_page_dn_info(page) -> dict:
     }
 
 
-def _scan_merged_signed_pdf(blob: bytes, filename: str, progress_cb=None):
+def _extract_page_dn_info(page, ocr_engine=None) -> dict:
+    txt = page.extract_text() or ""
+    parsed = _parse_dn_fields_from_text(txt)
+    if parsed["dn_no"] or parsed["da_no"]:
+        return parsed
+
+    if ocr_engine:
+        try:
+            hdr_crop = page.crop((0, 0, page.width, page.height * 0.45))
+            hdr_im = hdr_crop.to_image(resolution=220).original
+            ocr_txt = _run_ocr_on_image(hdr_im, ocr_engine)
+            parsed_ocr = _parse_dn_fields_from_text(ocr_txt)
+            if parsed_ocr["dn_no"] or parsed_ocr["da_no"]:
+                return parsed_ocr
+            full_im = page.to_image(resolution=180).original
+            for angle in (0, 180, 90, 270):
+                test_im = full_im if angle == 0 else full_im.rotate(angle, expand=True)
+                ocr_full = _run_ocr_on_image(test_im, ocr_engine)
+                parsed_full = _parse_dn_fields_from_text(ocr_full)
+                if parsed_full["dn_no"] or parsed_full["da_no"]:
+                    return parsed_full
+                if angle == 0 and parsed_full["has_text"] and not parsed["has_text"]:
+                    parsed = parsed_full
+        except Exception:
+            pass
+
+    return parsed
+
+
+def _db_dn_da_lookup_maps():
+    """Return (by_dn, by_da) cross-reference dicts from Orders Database + Saved Advices."""
+    by_dn = {}
+    by_da = {}
+    by_ord = {}
+    for ord_row in load_index():
+        ono = str(ord_row.get("order_no", "")).strip()
+        if ono:
+            by_ord[ono] = ord_row
+        for d_str in re.split(r"[,\s]+", str(ord_row.get("dn_no", ""))):
+            d_clean = re.sub(r"[^0-9A-Za-z_-]", "", d_str.strip())
+            if d_clean:
+                entry = dict(ord_row)
+                entry.setdefault("da_list", [])
+                by_dn[d_clean] = entry
+
+    for rec in load_advices():
+        da_clean = re.sub(r"[^A-Za-z0-9_-]", "", str(rec.get("da_no", "")).strip())
+        if not da_clean:
+            continue
+        ono = str(rec.get("order_no", "")).strip()
+        ord_info = by_ord.get(ono, {})
+        sid = str(rec.get("source_id", "")).strip()
+        linked_dn = ""
+        m_sid = re.search(r"(17\d{6})", sid)
+        if m_sid:
+            linked_dn = m_sid.group(1)
+        elif ord_info:
+            dns = [
+                re.sub(r"[^0-9A-Za-z_-]", "", x.strip())
+                for x in re.split(r"[,\s]+", str(ord_info.get("dn_no", "")))
+                if x.strip()
+            ]
+            if len(dns) == 1:
+                linked_dn = dns[0]
+        by_da[da_clean] = {
+            "da_no": da_clean,
+            "dn_no": linked_dn,
+            "order_no": ono,
+            "pi_no": ord_info.get("pi_no", ""),
+            "customer": rec.get("customer") or ord_info.get("customer", ""),
+            "project": rec.get("project") or ord_info.get("project", ""),
+            "dn_date": rec.get("date") or "",
+        }
+        if linked_dn:
+            ent = by_dn.setdefault(linked_dn, dict(ord_info))
+            lst = ent.setdefault("da_list", [])
+            if da_clean not in lst:
+                lst.append(da_clean)
+    return by_dn, by_da
+def _scan_merged_signed_pdf(blob: bytes, filename: str, progress_cb=None, ocr_engine=None):
     rows = []
+    by_dn, by_da = _db_dn_da_lookup_maps()
     last_dn = ""
+    last_da = ""
     with pdfplumber.open(io.BytesIO(blob)) as pdf:
         total = len(pdf.pages)
         for idx, page in enumerate(pdf.pages):
-            info = _extract_page_dn_info(page)
+            info = _extract_page_dn_info(page, ocr_engine=ocr_engine)
             detected_dn = info["dn_no"]
+            detected_da = info["da_no"]
+            order_no = info["order_no"]
+            customer = info["customer"]
+            project = info["project"]
+            pi_no = info["pi_no"]
+            dn_date = info["dn_date"]
+
+            if detected_da and not detected_dn and detected_da in by_da:
+                detected_dn = by_da[detected_da].get("dn_no", "")
+
             carried = False
-            if detected_dn:
-                last_dn = detected_dn
-            elif last_dn and not info["has_text"]:
-                detected_dn = ""
-            elif last_dn and info["printed_page"] and info["printed_page"] > 1:
+            if detected_dn or detected_da:
+                if detected_dn:
+                    last_dn = detected_dn
+                if detected_da:
+                    last_da = detected_da
+                elif detected_dn:
+                    last_da = ""
+            elif (last_dn or last_da) and info["printed_page"] and info["printed_page"] > 1:
                 detected_dn = last_dn
+                detected_da = last_da
                 carried = True
 
-            status = "Text OK" if info["has_text"] else "Image Scan (enter DN #)"
-            if carried and detected_dn:
-                status = f"Continuation ({detected_dn})"
-            elif info["has_text"] and not detected_dn:
-                status = "DN # not found (enter manually)"
+            if detected_da and detected_da in by_da:
+                da_ref = by_da[detected_da]
+                order_no = order_no or da_ref.get("order_no", "")
+                customer = customer or da_ref.get("customer", "")
+                project = project or da_ref.get("project", "")
+                pi_no = pi_no or da_ref.get("pi_no", "")
+                dn_date = dn_date or da_ref.get("dn_date", "")
+            if detected_dn and detected_dn in by_dn:
+                dn_ref = by_dn[detected_dn]
+                order_no = order_no or dn_ref.get("order_no", "")
+                customer = customer or dn_ref.get("customer", "")
+                project = project or dn_ref.get("project", "")
+                pi_no = pi_no or dn_ref.get("pi_no", "")
+
+            has_embedded = bool((page.extract_text() or "").strip())
+            if (detected_dn or detected_da) and not carried:
+                status = "Text OK" if has_embedded else "OCR OK"
+            elif carried:
+                status = f"Continuation ({detected_dn or detected_da})"
+            elif info["has_text"]:
+                status = "ID not found (enter manually)"
+            else:
+                status = "Image Scan (enter DN / DA #)"
 
             rows.append(
                 {
                     "Source PDF": filename,
                     "PDF Page": idx + 1,
-                    "DN #": detected_dn,
+                    "Doc Type": info["doc_kind"],
+                    "DN # (170...)": detected_dn,
+                    "DA # (200...)": detected_da,
+                    "Order #": order_no,
+                    "Customer": customer,
+                    "Project": project,
+                    "Date": dn_date,
+                    "PI #": pi_no,
                     "Printed Pg": str(info["printed_page"] or ""),
-                    "Date": info["dn_date"],
-                    "PI #": info["pi_no"],
-                    "Customer": info["customer"],
-                    "Project": info["project"],
                     "Scan Status": status,
                 }
             )
-            if progress_cb and ((idx + 1) % 5 == 0 or idx + 1 == total):
+            if progress_cb and ((idx + 1) % 3 == 0 or idx + 1 == total):
                 progress_cb((idx + 1) / max(total, 1), idx + 1, total)
     return rows
+
+
+def _apply_dn_da_to_rows(df: pd.DataFrame, mask, dn_clean: str, da_clean: str, by_dn: dict, by_da: dict):
+    out = df.copy()
+    if da_clean and not dn_clean and da_clean in by_da:
+        dn_clean = by_da[da_clean].get("dn_no", "")
+    if dn_clean:
+        out.loc[mask, "DN # (170...)"] = dn_clean
+    if da_clean:
+        out.loc[mask, "DA # (200...)"] = da_clean
+        out.loc[mask, "Doc Type"] = "Delivery Advice (200...)"
+    elif dn_clean:
+        out.loc[mask, "Doc Type"] = "Delivery Note (170...)"
+    out.loc[mask, "Scan Status"] = "Manual Range OK"
+
+    ref = by_dn.get(dn_clean, {}) if dn_clean else {}
+    if not ref and da_clean:
+        ref = by_da.get(da_clean, {})
+    if ref:
+        for col, k in (
+            ("Order #", "order_no"),
+            ("Customer", "customer"),
+            ("Project", "project"),
+            ("PI #", "pi_no"),
+            ("Date", "dn_date"),
+        ):
+            val = str(ref.get(k, "") or "").strip()
+            if val:
+                empty_col = mask & (out[col].astype(str).str.strip() == "")
+                out.loc[empty_col, col] = val
+    return out
+
+
+def _apply_range_rules(df: pd.DataFrame, src_name: str, rules_text: str, by_dn: dict, by_da: dict):
+    """Apply '1-3:17068876/20000644, 4:17068880, 5:20000645' rules to df."""
+    out = df.copy()
+    applied = 0
+    for part in re.split(r"[,;\n]+", str(rules_text or "")):
+        part = part.strip()
+        if not part or ":" not in part:
+            continue
+        rng_s, ids_s = part.split(":", 1)
+        tokens = [
+            re.sub(r"[^A-Za-z0-9_-]", "", t.strip())
+            for t in re.split(r"[/+|]+", ids_s.strip())
+            if t.strip()
+        ]
+        if not tokens:
+            continue
+        dn_clean = ""
+        da_clean = ""
+        for tok in tokens:
+            if tok.startswith("200") and not da_clean:
+                da_clean = tok
+            elif not dn_clean:
+                dn_clean = tok
+            elif not da_clean:
+                da_clean = tok
+        rng_s = rng_s.strip()
+        m = re.match(r"^(\d+)\s*-\s*(\d+)$", rng_s)
+        if m:
+            p1, p2 = int(m.group(1)), int(m.group(2))
+            if p1 > p2:
+                p1, p2 = p2, p1
+            mask = (out["Source PDF"] == src_name) & (out["PDF Page"] >= p1) & (out["PDF Page"] <= p2)
+            out = _apply_dn_da_to_rows(out, mask, dn_clean, da_clean, by_dn, by_da)
+            applied += int(mask.sum())
+        elif rng_s.isdigit():
+            p1 = int(rng_s)
+            mask = (out["Source PDF"] == src_name) & (out["PDF Page"] == p1)
+            out = _apply_dn_da_to_rows(out, mask, dn_clean, da_clean, by_dn, by_da)
+            applied += int(mask.sum())
+    return out, applied
 
 
 def _format_page_ranges(pages_1based: list) -> str:
@@ -4137,28 +4425,29 @@ def _render_pdf_preview_images(pdf_bytes: bytes, max_pages: int = 10, resolution
 
 
 def page_signed_dns():
-    st.subheader("Signed Delivery Notes")
+    st.subheader("Signed Delivery Notes & Advices")
     st.caption(
-        "Upload merged customer-signed Delivery Note PDFs (1 to 200+ pages). "
-        "Each Delivery Note is split and saved as its own separate PDF for instant search and download."
+        "Upload merged customer-signed PDFs (1 to 200+ pages) containing Delivery Notes (170...) and/or Delivery Advices (200...). "
+        "Search by either 170... or 200... to read on screen or download."
         if is_admin
-        else "Search any Delivery Note number (e.g. 17068876) to read it on screen or download its signed PDF."
+        else "Search any Delivery Note (170...) or Delivery Advice (200...) to read on screen or download its signed PDF."
     )
 
     if is_admin:
         existing_cnt = len(load_signed_dns())
+        ocr_engine, _ = _get_ocr_engine()
         with st.expander(
-            "➕ Upload & Split Signed Delivery Note PDFs (Admin Only)",
+            "➕ Upload & Split Signed Delivery Note / Advice PDFs (Admin Only)",
             expanded=(existing_cnt == 0),
         ):
             ups = st.file_uploader(
-                "Upload merged signed Delivery Note PDF(s)",
+                "Upload merged signed Delivery Note / Advice PDF(s)",
                 type=["pdf"],
                 accept_multiple_files=True,
                 key="sdn_uploader",
             )
             if ups:
-                sig = tuple((u.name, len(u.getvalue())) for u in ups)
+                sig = tuple((u.name, len(u.getvalue()), str(ocr_engine)) for u in ups)
                 if ss.get("sdn_scan_sig") != sig:
                     all_rows = []
                     blobs = {}
@@ -4174,28 +4463,40 @@ def page_signed_dns():
                                 text=f"Scanning {fname}: page {cur_p}/{tot_p}...",
                             )
 
-                        all_rows.extend(_scan_merged_signed_pdf(blob, u.name, progress_cb=_cb))
+                        all_rows.extend(
+                            _scan_merged_signed_pdf(blob, u.name, progress_cb=_cb, ocr_engine=ocr_engine)
+                        )
                     bar.empty()
                     ss.sdn_scan_sig = sig
                     ss.sdn_scan_blobs = blobs
                     ss.sdn_scan_df = pd.DataFrame(all_rows)
+                    ss.pop("sdn_scan_editor", None)
 
                 scan_df = ss.get("sdn_scan_df")
                 blobs = ss.get("sdn_scan_blobs", {})
                 if scan_df is not None and not scan_df.empty:
-                    unassigned = int((scan_df["DN #"].astype(str).str.strip() == "").sum())
-                    detected_dns = scan_df["DN #"].astype(str).str.strip()
-                    uniq_dns = sorted(set(d for d in detected_dns if d))
-                    m1, m2, m3 = st.columns(3)
+                    dn_col = scan_df["DN # (170...)"].astype(str).str.strip()
+                    da_col = scan_df["DA # (200...)"].astype(str).str.strip()
+                    unassigned = int(((dn_col == "") & (da_col == "")).sum())
+                    uniq_dns = sorted(set(d for d in dn_col if d))
+                    uniq_das = sorted(set(d for d in da_col if d))
+                    m1, m2, m3, m4 = st.columns(4)
                     m1.metric("Uploaded PDFs", len(blobs))
                     m2.metric("Total Pages", len(scan_df))
-                    m3.metric("Detected Unique DNs", len(uniq_dns))
+                    m3.metric("Detected DNs (170...)", len(uniq_dns))
+                    m4.metric("Detected DAs (200...)", len(uniq_das))
 
-                    if unassigned:
+                    if unassigned and not ocr_engine:
                         st.warning(
-                            f"{unassigned} page(s) did not have readable OCR text or a detected DN #. "
-                            "You can inspect pages below and type their DN # directly in the **DN #** column "
-                            "(pages with the same DN # merge automatically into one PDF)."
+                            "Your scanner saved this PDF as images without embedded text, and automatic OCR is not installed on the server yet. "
+                            "To enable auto-reading on scanned PDFs: add `tesseract-ocr` to `packages.txt` and `pytesseract` to `requirements.txt` in GitHub "
+                            "(or enable **Searchable PDF** on your Konica Minolta scanner). "
+                            "You can also assign pages fast using **Quick Page-Range Assign** below."
+                        )
+                    elif unassigned:
+                        st.warning(
+                            f"{unassigned} page(s) did not have a detected DN # or DA #. "
+                            "Use **Quick Page-Range Assign** or type directly in the **DN # (170...)** / **DA # (200...)** columns."
                         )
 
                     edited_df = st.data_editor(
@@ -4206,18 +4507,68 @@ def page_signed_dns():
                         column_config={
                             "Source PDF": st.column_config.TextColumn(disabled=True),
                             "PDF Page": st.column_config.NumberColumn(disabled=True, width="small"),
-                            "DN #": st.column_config.TextColumn(
-                                help="Delivery Note number (pages with the same DN # will be combined into one separate PDF)",
+                            "Doc Type": st.column_config.TextColumn(disabled=True),
+                            "DN # (170...)": st.column_config.TextColumn(
+                                help="Delivery Note number (170...). Pages sharing the same DN # merge together.",
+                            ),
+                            "DA # (200...)": st.column_config.TextColumn(
+                                help="Delivery Advice number (200...). Can be paired with a DN # (170...) or saved alone.",
                             ),
                             "Printed Pg": st.column_config.TextColumn(disabled=True, width="small"),
                             "Scan Status": st.column_config.TextColumn(disabled=True),
                         },
                     )
 
-                    with st.expander("👁 Preview a page from the uploaded PDF (helpful for image scans)", expanded=False):
+                    with st.expander("⚡ Quick Page-Range Assign (for image scans: 170... & 200...)", expanded=bool(unassigned)):
+                        src_names = list(blobs.keys())
+                        qc1, qc2, qc3, qc4, qc5, qc6 = st.columns([1.8, 0.9, 0.9, 1.3, 1.3, 1.1])
+                        q_src = qc1.selectbox("PDF file", src_names, key="sdn_rng_src")
+                        max_q_pg = max(len(edited_df[edited_df["Source PDF"] == q_src]), 1)
+                        q_from = int(qc2.number_input("From Pg", min_value=1, max_value=max_q_pg, value=1, step=1, key="sdn_rng_from"))
+                        q_to = int(qc3.number_input("To Pg", min_value=1, max_value=max_q_pg, value=min(1, max_q_pg), step=1, key="sdn_rng_to"))
+                        q_dn = qc4.text_input("DN # (170...)", placeholder="17068876", key="sdn_rng_dn")
+                        q_da = qc5.text_input("DA # (200...)", placeholder="20000644", key="sdn_rng_da")
+                        qc6.write("")
+                        if qc6.button("Apply", key="sdn_rng_apply"):
+                            dn_clean = re.sub(r"[^A-Za-z0-9_-]", "", q_dn.strip())
+                            da_clean = re.sub(r"[^A-Za-z0-9_-]", "", q_da.strip())
+                            if not dn_clean and not da_clean:
+                                st.error("Enter a DN # (170...) or DA # (200...) first.")
+                            else:
+                                by_dn, by_da = _db_dn_da_lookup_maps()
+                                p1, p2 = min(q_from, q_to), max(q_from, q_to)
+                                mask = (
+                                    (edited_df["Source PDF"] == q_src)
+                                    & (edited_df["PDF Page"] >= p1)
+                                    & (edited_df["PDF Page"] <= p2)
+                                )
+                                ss.sdn_scan_df = _apply_dn_da_to_rows(
+                                    edited_df, mask, dn_clean, da_clean, by_dn, by_da
+                                )
+                                ss.pop("sdn_scan_editor", None)
+                                st.rerun()
+
+                        bulk_txt = st.text_input(
+                            "Or paste multiple ranges (use `/` to pair DN + DA, e.g. `1-3:17068876/20000644, 4-5:17068880, 6:20000645`)",
+                            key="sdn_bulk_rng",
+                        )
+                        if st.button("Apply Bulk Ranges", key="sdn_bulk_btn"):
+                            by_dn, by_da = _db_dn_da_lookup_maps()
+                            updated, cnt = _apply_range_rules(edited_df, q_src, bulk_txt, by_dn, by_da)
+                            if cnt == 0:
+                                st.error("No valid ranges found. Format: 1-3:17068876/20000644, 4:17068880")
+                            else:
+                                ss.sdn_scan_df = updated
+                                ss.pop("sdn_scan_editor", None)
+                                st.rerun()
+
+                    with st.expander(
+                        "👁 Preview a page from the uploaded PDF (helpful for image scans)",
+                        expanded=bool(unassigned and not ocr_engine),
+                    ):
                         pc1, pc2 = st.columns([2, 1])
                         src_pick = pc1.selectbox("PDF file", list(blobs.keys()), key="sdn_prev_src")
-                        max_p = len(scan_df[scan_df["Source PDF"] == src_pick])
+                        max_p = len(edited_df[edited_df["Source PDF"] == src_pick])
                         pg_pick = int(
                             pc2.number_input(
                                 "Page #",
@@ -4235,45 +4586,61 @@ def page_signed_dns():
                         except Exception as ex:
                             st.error(f"Could not render preview: {ex}")
 
-                    overwrite_mode = st.radio(
-                        "If a DN # already exists on the server:",
-                        ["Replace existing Signed DN PDF", "Skip already saved DN #"],
-                        horizontal=True,
+                    mc1, mc2 = st.columns(2)
+                    pair_mode = mc1.radio(
+                        "Delivery Note (170...) & Delivery Advice (200...) grouping:",
+                        [
+                            "Merge DN (170...) + its DA (200...) into ONE PDF",
+                            "Save DN (170...) and DA (200...) as separate PDFs",
+                        ],
+                        key="sdn_pair_mode",
+                    )
+                    overwrite_mode = mc2.radio(
+                        "If a DN / DA already exists on the server:",
+                        ["Replace existing PDF", "Skip already saved"],
                         key="sdn_dup_mode",
                     )
-
-                    if st.button("✂️ Split & Save Each Delivery Note Separately", type="primary"):
+                    if st.button("✂️ Split & Save Signed PDFs", type="primary"):
+                        by_dn, by_da = _db_dn_da_lookup_maps()
+                        merge_pair = pair_mode.startswith("Merge")
                         grouped = {}
                         for _, row in edited_df.iterrows():
-                            dn_clean = re.sub(r"[^A-Za-z0-9_-]", "", str(row.get("DN #", "")).strip())
-                            if not dn_clean:
+                            r_dict = row.to_dict()
+                            dn_clean = re.sub(r"[^A-Za-z0-9_-]", "", str(r_dict.get("DN # (170...)", "")).strip())
+                            da_clean = re.sub(r"[^A-Za-z0-9_-]", "", str(r_dict.get("DA # (200...)", "")).strip())
+                            if not dn_clean and not da_clean:
                                 continue
-                            grouped.setdefault(dn_clean, []).append(row.to_dict())
+                            if not dn_clean and da_clean and da_clean in by_da:
+                                dn_clean = by_da[da_clean].get("dn_no", "")
+                            r_dict["_dn"] = dn_clean
+                            r_dict["_da"] = da_clean
+
+                            if merge_pair:
+                                g_key = dn_clean if dn_clean else f"DA_{da_clean}"
+                            else:
+                                is_da_row = bool(da_clean) and (
+                                    str(r_dict.get("Doc Type", "")).startswith("Delivery Advice") or not dn_clean
+                                )
+                                g_key = f"DA_{da_clean}" if is_da_row else dn_clean
+                            grouped.setdefault(g_key, []).append(r_dict)
 
                         if not grouped:
-                            st.error("No DN numbers entered or detected. Fill at least one DN # above.")
+                            st.error("No DN # (170...) or DA # (200...) entered or detected above.")
                         else:
-                            db_by_dn = {}
-                            for ord_row in load_index():
-                                for d_str in re.split(r"[,\s]+", str(ord_row.get("dn_no", ""))):
-                                    d_clean = re.sub(r"[^0-9A-Za-z_-]", "", d_str.strip())
-                                    if d_clean:
-                                        db_by_dn[d_clean] = ord_row
-
                             saved_cnt = 0
                             skipped_cnt = 0
                             save_bar = st.progress(0.0, text="Splitting PDFs...")
-                            dn_keys = list(grouped.keys())
-                            for i, dn_key in enumerate(dn_keys):
-                                out_pdf_p = _sdn_pdf_path(dn_key)
-                                out_meta_p = _sdn_meta_path(dn_key)
+                            g_keys = list(grouped.keys())
+                            for i, g_key in enumerate(g_keys):
+                                out_pdf_p = _sdn_pdf_path(g_key)
+                                out_meta_p = _sdn_meta_path(g_key)
                                 if overwrite_mode.startswith("Skip") and os.path.exists(out_pdf_p):
                                     skipped_cnt += 1
                                     continue
 
-                                rows_for_dn = grouped[dn_key]
+                                rows_grp = grouped[g_key]
                                 by_src = {}
-                                for r in rows_for_dn:
+                                for r in rows_grp:
                                     by_src.setdefault(r["Source PDF"], []).append(int(r["PDF Page"]) - 1)
 
                                 part_pdfs = []
@@ -4316,19 +4683,29 @@ def page_signed_dns():
                                 if not final_pdf:
                                     continue
 
-                                ord_hit = db_by_dn.get(dn_key, {})
-                                customer = next((str(r.get("Customer", "")).strip() for r in rows_for_dn if str(r.get("Customer", "")).strip()), "") or ord_hit.get("customer", "")
-                                project = next((str(r.get("Project", "")).strip() for r in rows_for_dn if str(r.get("Project", "")).strip()), "") or ord_hit.get("project", "")
-                                pi_no = next((str(r.get("PI #", "")).strip() for r in rows_for_dn if str(r.get("PI #", "")).strip()), "") or ord_hit.get("pi_no", "")
-                                dn_date = next((str(r.get("Date", "")).strip() for r in rows_for_dn if str(r.get("Date", "")).strip()), "") or ord_hit.get("dn_date", "")
-                                order_no = ord_hit.get("order_no", "")
+                                dns_in_grp = sorted(set(r["_dn"] for r in rows_grp if r["_dn"]))
+                                das_in_grp = sorted(set(r["_da"] for r in rows_grp if r["_da"]))
+                                main_dn = dns_in_grp[0] if dns_in_grp else ""
+                                da_str = ", ".join(das_in_grp)
+                                ref_hit = by_dn.get(main_dn, {}) if main_dn else {}
+                                if not ref_hit and das_in_grp:
+                                    ref_hit = by_da.get(das_in_grp[0], {})
+
+                                customer = next((str(r.get("Customer", "")).strip() for r in rows_grp if str(r.get("Customer", "")).strip()), "") or ref_hit.get("customer", "")
+                                project = next((str(r.get("Project", "")).strip() for r in rows_grp if str(r.get("Project", "")).strip()), "") or ref_hit.get("project", "")
+                                pi_no = next((str(r.get("PI #", "")).strip() for r in rows_grp if str(r.get("PI #", "")).strip()), "") or ref_hit.get("pi_no", "")
+                                dn_date = next((str(r.get("Date", "")).strip() for r in rows_grp if str(r.get("Date", "")).strip()), "") or ref_hit.get("dn_date", "")
+                                order_no = next((str(r.get("Order #", "")).strip() for r in rows_grp if str(r.get("Order #", "")).strip()), "") or ref_hit.get("order_no", "")
 
                                 src_desc = ", ".join(
                                     f"{sn} [{_format_page_ranges([idx + 1 for idx in idxs])}]"
                                     for sn, idxs, _ in part_pdfs
                                 )
                                 meta = {
-                                    "dn_no": dn_key,
+                                    "doc_key": g_key,
+                                    "dn_no": ", ".join(dns_in_grp) if len(dns_in_grp) > 1 else main_dn,
+                                    "da_no": da_str,
+                                    "da_nos": das_in_grp,
                                     "order_no": order_no,
                                     "pi_no": pi_no,
                                     "dn_date": dn_date,
@@ -4344,13 +4721,13 @@ def page_signed_dns():
                                 with open(out_meta_p, "w", encoding="utf-8") as fh:
                                     json.dump(meta, fh, ensure_ascii=False, indent=1)
                                 saved_cnt += 1
-                                save_bar.progress((i + 1) / len(dn_keys), text=f"Saved DN {dn_key} ({i + 1}/{len(dn_keys)})...")
+                                save_bar.progress((i + 1) / len(g_keys), text=f"Saved {g_key} ({i + 1}/{len(g_keys)})...")
                             save_bar.empty()
-                            for k in ("sdn_scan_sig", "sdn_scan_blobs", "sdn_scan_df"):
+                            for k in ("sdn_scan_sig", "sdn_scan_blobs", "sdn_scan_df", "sdn_scan_editor"):
                                 ss.pop(k, None)
-                            msg = f"Saved {saved_cnt} separate Signed Delivery Note PDF(s) to the server."
+                            msg = f"Saved {saved_cnt} Signed PDF(s) to the server."
                             if skipped_cnt:
-                                msg += f" ({skipped_cnt} existing DN(s) skipped.)"
+                                msg += f" ({skipped_cnt} existing item(s) skipped.)"
                             ss.flash = msg
                             st.rerun()
 
@@ -4367,24 +4744,35 @@ def page_signed_dns():
     uniq_custs = len(set(r.get("customer", "").strip() for r in items if r.get("customer", "").strip()))
     latest_dt = max((r.get("uploaded_at", "")[:10] for r in items), default="-")
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Signed Delivery Notes", f"{len(items):,}")
+    k1.metric("Signed Documents", f"{len(items):,}")
     k2.metric("Total Signed Pages", f"{tot_pages:,}")
     k3.metric("Customers", f"{uniq_custs:,}")
     k4.metric("Last Updated", latest_dt or "-")
 
     q = st.text_input(
-        "🔍 Search Delivery Note # (auto-finds separated PDF)",
-        placeholder="e.g. 17068876, or Order #, PI #, Customer, Project, Date...",
+        "🔍 Search DN # (170...) or Delivery Advice # (200...)",
+        placeholder="e.g. 17068876, 20000644, Order #, PI #, Customer, Project, Date...",
         key="sdn_search_q",
     ).strip()
+
+    def _item_id_tokens(r):
+        toks = set()
+        for fld in (r.get("doc_key", ""), r.get("dn_no", ""), r.get("da_no", "")):
+            for p in re.split(r"[,;\s]+", str(fld).lower()):
+                if p:
+                    toks.add(p)
+        for d in (r.get("da_nos") or []):
+            if str(d).strip():
+                toks.add(str(d).strip().lower())
+        return toks
 
     q_low = q.lower()
     if not q_low:
         filtered = items
     else:
         tokens = [t for t in re.split(r"[,;\s]+", q_low) if t]
-        dn_set_tokens = set(tokens)
-        exact_multi = [r for r in items if str(r.get("dn_no", "")).lower() in dn_set_tokens]
+        q_set = set(tokens)
+        exact_multi = [r for r in items if _item_id_tokens(r) & q_set]
         if len(tokens) > 1 and exact_multi:
             filtered = exact_multi
         else:
@@ -4395,7 +4783,9 @@ def page_signed_dns():
                     t
                     in " ".join(
                         [
+                            str(r.get("doc_key", "")),
                             str(r.get("dn_no", "")),
+                            str(r.get("da_no", "")),
                             str(r.get("order_no", "")),
                             str(r.get("pi_no", "")),
                             str(r.get("dn_date", "")),
@@ -4409,31 +4799,44 @@ def page_signed_dns():
             ]
 
     if not filtered:
-        st.warning(f"No signed Delivery Note matched '{q}'.")
+        st.warning(f"No signed Delivery Note or Delivery Advice matched '{q}'.")
         return
 
-    exact_hit = next((r for r in filtered if str(r.get("dn_no", "")).lower() == q_low), None)
+    exact_hit = next((r for r in filtered if q_low and q_low in _item_id_tokens(r)), None)
     pick_item = exact_hit or (filtered[0] if len(filtered) == 1 else None)
+
+    def _display_label(r):
+        dn_p = str(r.get("dn_no") or "").strip()
+        da_p = str(r.get("da_no") or "").strip()
+        if dn_p and da_p:
+            return f"DN {dn_p} + DA {da_p}"
+        if da_p:
+            return f"DA {da_p}"
+        return f"DN {dn_p or r.get('doc_key', '')}"
 
     if len(filtered) > 1 and exact_hit is None:
         labels = {
-            r["dn_no"]: f"DN {r['dn_no']} | {r.get('dn_date') or '-'} | {r.get('customer') or '-'} ({r.get('page_count', 1)}p)"
+            r["doc_key"]: f"{_display_label(r)} | {r.get('dn_date') or '-'} | {r.get('customer') or '-'} ({r.get('page_count', 1)}p)"
             for r in filtered
         }
-        chosen_dn = st.selectbox(
-            "Select a Delivery Note to read or download its separate PDF",
+        chosen_key = st.selectbox(
+            "Select a Delivery Note / Delivery Advice to read or download its PDF",
             list(labels.keys()),
             format_func=lambda k: labels[k],
             key="sdn_pick_dn",
         )
-        pick_item = next((r for r in filtered if r["dn_no"] == chosen_dn), filtered[0])
+        pick_item = next((r for r in filtered if r["doc_key"] == chosen_key), filtered[0])
 
     if pick_item:
-        dn_id = pick_item["dn_no"]
+        dkey = pick_item["doc_key"]
+        lbl = _display_label(pick_item)
+        dl_name = f"Signed_{dkey}.pdf"
+        if pick_item.get("dn_no") and pick_item.get("da_no"):
+            dl_name = f"Signed_DN_{pick_item['dn_no']}_DA_{pick_item['da_no'].replace(', ', '_')}.pdf"
         with open(pick_item["pdf_path"], "rb") as fh:
             pdf_bytes = fh.read()
         st.success(
-            f"**Signed DN {dn_id}** — {pick_item.get('customer') or '-'} | "
+            f"**{lbl}** — {pick_item.get('customer') or '-'} | "
             f"Project: {pick_item.get('project') or '-'} | "
             f"Order: {pick_item.get('order_no') or '-'} | "
             f"PI: {pick_item.get('pi_no') or '-'} | "
@@ -4442,20 +4845,20 @@ def page_signed_dns():
         )
         dc1, dc2 = st.columns([2, 2])
         dc1.download_button(
-            f"📥 Download Signed DN {dn_id}.pdf",
+            f"📥 Download {lbl}.pdf",
             pdf_bytes,
-            file_name=f"Signed_DN_{dn_id}.pdf",
+            file_name=dl_name,
             mime="application/pdf",
             type="primary",
             use_container_width=True,
-            key=f"sdn_dl_{dn_id}",
+            key=f"sdn_dl_{dkey}",
         )
         if len(filtered) > 1:
             zip_buf = io.BytesIO()
             with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
                 for r in filtered:
                     if os.path.exists(r["pdf_path"]):
-                        zf.write(r["pdf_path"], f"Signed_DN_{r['dn_no']}.pdf")
+                        zf.write(r["pdf_path"], f"Signed_{r['doc_key']}.pdf")
             dc2.download_button(
                 f"📦 Download All {len(filtered)} Listed PDFs (.zip)",
                 zip_buf.getvalue(),
@@ -4465,33 +4868,34 @@ def page_signed_dns():
                 key="sdn_dl_zip",
             )
 
-        with st.expander(f"👁 Read / Preview Signed DN {dn_id} ({pick_item.get('page_count', 1)} page(s))", expanded=bool(q)):
+        with st.expander(f"👁 Read / Preview {lbl} ({pick_item.get('page_count', 1)} page(s))", expanded=bool(q)):
             try:
                 imgs, tot_p = _render_pdf_preview_images(pdf_bytes, max_pages=15, resolution=140)
                 for pnum, im in imgs:
-                    st.image(im, caption=f"Signed DN {dn_id} — Page {pnum} of {tot_p}", use_container_width=True)
+                    st.image(im, caption=f"{lbl} — Page {pnum} of {tot_p}", use_container_width=True)
                 if tot_p > len(imgs):
                     st.info(f"Showing first {len(imgs)} of {tot_p} pages. Download the PDF above to view all pages.")
             except Exception as ex:
                 st.warning(f"Preview unavailable ({ex}). Please use the Download button above.")
 
         if is_admin:
-            with st.expander(f"🗑 Delete Signed DN {dn_id} (Admin Only)"):
-                st.caption("Moves this signed Delivery Note PDF to 7. Recently Deleted.")
-                if st.checkbox(f"Yes, delete Signed DN {dn_id}", key=f"sdn_del_chk_{dn_id}") and st.button(
+            with st.expander(f"🗑 Delete {lbl} (Admin Only)"):
+                st.caption("Moves this signed PDF to 7. Recently Deleted.")
+                if st.checkbox(f"Yes, delete {lbl}", key=f"sdn_del_chk_{dkey}") and st.button(
                     "Delete",
-                    key=f"sdn_del_btn_{dn_id}",
+                    key=f"sdn_del_btn_{dkey}",
                 ):
-                    delete_signed_dn(dn_id)
-                    ss.flash = f"Signed DN {dn_id} moved to Recently Deleted."
+                    delete_signed_dn(dkey, lbl)
+                    ss.flash = f"{lbl} moved to Recently Deleted."
                     st.rerun()
 
     st.divider()
-    st.markdown("**📋 Signed Delivery Notes Overview**")
+    st.markdown("**📋 Signed Delivery Notes & Advices Overview**")
     ov_df = pd.DataFrame(
         [
             {
-                "DN #": r.get("dn_no", ""),
+                "DN # (170...)": r.get("dn_no", "") or "-",
+                "DA # (200...)": r.get("da_no", "") or "-",
                 "DN Date": r.get("dn_date", "") or "-",
                 "Order #": r.get("order_no", "") or "-",
                 "PI #": r.get("pi_no", "") or "-",
@@ -4506,8 +4910,6 @@ def page_signed_dns():
         ]
     )
     st.dataframe(ov_df, use_container_width=True, hide_index=True)
-
-
 # =====================================================================
 #  ROUTER (server-enforced role guard)
 # =====================================================================
