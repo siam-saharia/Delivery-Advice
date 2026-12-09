@@ -1560,39 +1560,19 @@ def order_financials(order_no, its, dm):
     return round(sub_ex, 2), vat_pct, vat_sar, tot_inc, deliv_inc, avail_inc
 
 
-def _kg_per_piece_map(order_no, items, source_id=None, header_kg=0.0):
-    """Returns {item_no: weight_per_piece_kg} distributed proportionally by glass area."""
-    out = {int(i["item_no"]): 0.0 for i in items}
-    total_kg = float(header_kg or 0)
-    calc_items = items
-    if total_kg <= 0 and order_no:
-        full = get_full_merged_doc(order_no)
-        if full:
-            sources = full.get("sources", [])
-            if source_id:
-                src = next((s for s in sources if s.get("source_id") == source_id), None)
-                if src:
-                    total_kg = _source_weight_kg(src)
-                    calc_items = src.get("items", []) or items
-            else:
-                dn_sources = [s for s in sources if s.get("doc_type") == "Delivery Note" or s.get("dn_no")]
-                active = dn_sources if dn_sources else sources[-1:]
-                total_kg = sum(_source_weight_kg(s) for s in active)
-    if total_kg <= 0 or not calc_items:
-        return out
-    tot_sqm = sum(
-        (int(it["width"]) * int(it["height"]) / 1_000_000) * int(it.get("order_qty", 0))
-        for it in calc_items
-    )
-    tot_qty = sum(int(it.get("order_qty", 0)) for it in calc_items)
-    for it in calc_items:
-        ino = int(it["item_no"])
-        if tot_sqm > 0:
-            pc_sqm = int(it["width"]) * int(it["height"]) / 1_000_000
-            out[ino] = round(total_kg * (pc_sqm / tot_sqm), 3)
-        elif tot_qty > 0:
-            out[ino] = round(total_kg / tot_qty, 3)
-    return out
+def order_sqm_kg(order_no, its, dm):
+    kg_pc_map = _kg_per_piece_map(order_no, its)
+    tot_sqm = avail_sqm = avail_kg = 0.0
+    for i in its:
+        ino = int(i["item_no"])
+        pc_sqm = int(i["width"]) * int(i["height"]) / 1_000_000
+        q_ord = int(i.get("order_qty", 0))
+        q_del = int(dm.get((order_no, ino), {}).get("qty", 0))
+        q_avail = max(0, q_ord - q_del)
+        tot_sqm += pc_sqm * q_ord
+        avail_sqm += pc_sqm * q_avail
+        avail_kg += float(kg_pc_map.get(ino, 0.0) or 0) * q_avail
+    return round(tot_sqm, 2), round(avail_sqm, 2), round(avail_kg, 2)
 
 
 def _source_header_items(order_no: str, src: dict):
