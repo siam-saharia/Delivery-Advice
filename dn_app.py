@@ -377,9 +377,10 @@ ITEM_START_RE = re.compile(r"^(\d{1,4})\s+ref:\s*(.*)$", re.I)
 ITEM_NOREF_RE = re.compile(r"^(\d{1,4})\s+(\d{2,5}\s*[xX×]\s*\d{2,5}.*)$")
 DIM_RE = re.compile(r"(\d{2,5})\s*[xX×]\s*(\d{2,5})")
 FOOTER_RE = re.compile(
-    r"^(total\b|delivery terms|despatch|dispatch|customer approval|factory manager|page\b)",
+    r"^(total\b|subtotal\b|pos\.|doc#|vat\b|tax\b|delivery terms|despatch|dispatch|customer approval|factory manager|page\b)",
     re.I,
 )
+PSQM_RE = re.compile(r"([\d,]+(?:\.\d+)?)\s*/\s*(?:sqm|sq\.?m|m2|m²)\b", re.I)
 
 
 def parse_item_line(line):
@@ -396,14 +397,34 @@ def parse_item_line(line):
         return None
     ref = rest[: d.start()].strip()
     ref = re.sub(r"\s+[\d,]+\.\d{2}$", "", ref).strip()
-    after = rest[d.end() :].split()
+    after_str = rest[d.end() :].strip()
+    after = after_str.split()
     qty = next((int(t) for t in after if re.fullmatch(r"\d+", t)), 1)
+    price_sqm = 0.0
+    line_amount = 0.0
+    mp = PSQM_RE.search(after_str)
+    if mp:
+        try:
+            price_sqm = float(mp.group(1).replace(",", ""))
+        except Exception:
+            price_sqm = 0.0
+        ma = re.search(r"([\d,]+(?:\.\d+)?)", after_str[mp.end() :])
+        if ma:
+            try:
+                line_amount = float(ma.group(1).replace(",", ""))
+            except Exception:
+                line_amount = 0.0
+    if line_amount <= 0 and price_sqm > 0:
+        w_mm, h_mm = int(d.group(1)), int(d.group(2))
+        line_amount = round((w_mm * h_mm / 1_000_000) * qty * price_sqm, 2)
     return dict(
         item_no=int(m.group(1)),
         ref=ref,
         width=int(d.group(1)),
         height=int(d.group(2)),
         order_qty=qty,
+        price_sqm=round(price_sqm, 2),
+        line_amount=round(line_amount, 2),
     )
 
 
@@ -530,23 +551,21 @@ def parse_order_pdf(blob: bytes):
             except Exception:
                 pass
 
-    header = dict(
-        doc_type=doc_type,
-        order_no=order_no,
-        pi_no=pi_no,
-        dn_no=dn_no,
-        partial_no=partial_no,
-        customer=customer,
-        project=grab(r"^Project:[ \t]*(.*)$"),
-        reference=re.sub(
-            r"\s*\((?:FACTORY\s+)?DELIVER[A-Z ]*\)?\s*$",
-            "",
-            grab(r"^Reference:[ \t]*(.*)$"),
-            flags=re.I,
-        ).strip(),
-        destination=destination,
-        weight_kg=total_kg,
-    )
+    subtotal_sar = vat_amt_sar = total_amt_sar = 0.0
+    vat_pct = 15.0
+    for m_t in re.finditer(
+        r"([\d,]+\.\d{2})\s+(15(?:\.0+)?|5(?:\.0+)?|0(?:\.0+)?)\s+([\d,]+\.\d{2})\s+([\d,]+\.\d{2})",
+        text,
+    ):
+        try:
+            s_v = float(m_t.group(1).replace(",", ""))
+            p_v = float(m_t.group(2))
+            t_v = float(m_t.group(3).replace(",", ""))
+            tot_v = float(m_t.group(4).replace(",", ""))
+            if abs((s_v + t_v) - tot_v) <= 1.0:
+                subtotal_sar, vat_pct, vat_amt_sar, total_amt_sar = s_v, p_v, t_v, tot_v
+        except Exception:
+            pass
 
     HEAD_RE = re.compile(r"width\s+height\b", re.I)
     start = next((i for i, l in enumerate(lines) if HEAD_RE.match(l)), None)
@@ -597,6 +616,34 @@ def parse_order_pdf(blob: bytes):
         if l.upper().startswith(("DOWSIL", "SEALANT")):
             continue
         desc_lines.append(re.sub(r"^\d+\s+(?=DGU)", "", l))
+
+    if subtotal_sar <= 0 and items:
+        subtotal_sar = round(sum(float(it.get("line_amount") or 0) for it in items), 2)
+    if subtotal_sar > 0 and total_amt_sar <= 0:
+        vat_amt_sar = round(subtotal_sar * (vat_pct / 100.0), 2)
+        total_amt_sar = round(subtotal_sar + vat_amt_sar, 2)
+
+    header = dict(
+        doc_type=doc_type,
+        order_no=order_no,
+        pi_no=pi_no,
+        dn_no=dn_no,
+        partial_no=partial_no,
+        customer=customer,
+        project=grab(r"^Project:[ \t]*(.*)$"),
+        reference=re.sub(
+            r"\s*\((?:FACTORY\s+)?DELIVER[A-Z ]*\)?\s*$",
+            "",
+            grab(r"^Reference:[ \t]*(.*)$"),
+            flags=re.I,
+        ).strip(),
+        destination=destination,
+        weight_kg=total_kg,
+        subtotal_sar=round(subtotal_sar, 2),
+        vat_pct=vat_pct,
+        vat_amount_sar=round(vat_amt_sar, 2),
+        total_amount_sar=round(total_amt_sar, 2),
+    )
     return header, items
 
 
@@ -853,6 +900,8 @@ def _merge_sources(order_no: str, sources: list, manual_items=None):
     doc_types = list(dict.fromkeys(s.get("doc_type", "Delivery Note") for s in sources if s.get("doc_type")))
     latest = sources[-1] if sources else {}
 
+    oc_apc, oc_rate, oc_vat = _extract_source_price_maps(sources)
+
     header = {
         "doc_type": " + ".join(doc_types) if len(doc_types) > 1 else latest.get("doc_type", "Delivery Note"),
         "order_no": order_no,
@@ -866,6 +915,7 @@ def _merge_sources(order_no: str, sources: list, manual_items=None):
         "project": next((s.get("project", "") for s in sources if s.get("project")), ""),
         "reference": next((s.get("reference", "") for s in sources if s.get("reference")), ""),
         "destination": next((s.get("destination", "") for s in sources if s.get("destination")), ""),
+        "vat_pct": oc_vat,
     }
 
     if manual_items is not None:
@@ -899,9 +949,19 @@ def _merge_sources(order_no: str, sources: list, manual_items=None):
                         "width": int(it["width"]),
                         "height": int(it["height"]),
                         "order_qty": qty,
+                        "price_sqm": float(it.get("price_sqm") or oc_rate.get(ino, 0.0) or 0),
+                        "amount_per_pc": float(oc_apc.get(ino, 0.0) or 0),
+                        "line_amount": float(it.get("line_amount") or 0),
                         "description": str(it.get("description", "")),
                         "sources": [contrib],
                     }
+        for ino, itm in by_item.items():
+            if not itm.get("price_sqm") and ino in oc_rate:
+                itm["price_sqm"] = oc_rate[ino]
+            if not itm.get("amount_per_pc") and ino in oc_apc:
+                itm["amount_per_pc"] = oc_apc[ino]
+            if not itm.get("line_amount") and itm.get("amount_per_pc"):
+                itm["line_amount"] = round(itm["amount_per_pc"] * itm["order_qty"], 2)
         merged_items = [by_item[k] for k in sorted(by_item)]
 
     return {
@@ -925,6 +985,31 @@ def save_doc(header, items, pdf_bytes=None):
         else f"{prefix}_{order_no}"
     )
 
+    items_clean = []
+    for it in items:
+        psqm = float(it.get("price_sqm") or 0)
+        lamt = float(it.get("line_amount") or 0)
+        q = int(it.get("order_qty", 0))
+        if lamt <= 0 and psqm > 0 and q > 0:
+            lamt = round((int(it["width"]) * int(it["height"]) / 1_000_000) * q * psqm, 2)
+        items_clean.append(
+            {
+                "item_no": int(it["item_no"]),
+                "ref": str(it.get("ref", "")),
+                "width": int(it["width"]),
+                "height": int(it["height"]),
+                "order_qty": q,
+                "price_sqm": round(psqm, 2),
+                "line_amount": round(lamt, 2),
+                "description": str(it.get("description", "")),
+            }
+        )
+
+    sub_sar = float(header.get("subtotal_sar") or 0) or round(sum(x["line_amount"] for x in items_clean), 2)
+    vat_pct = float(header.get("vat_pct") if header.get("vat_pct") is not None else 15.0)
+    vat_sar = float(header.get("vat_amount_sar") or 0) or round(sub_sar * (vat_pct / 100.0), 2)
+    tot_sar = float(header.get("total_amount_sar") or 0) or round(sub_sar + vat_sar, 2)
+
     new_source = {
         "source_id": source_id,
         "doc_type": header.get("doc_type", "Delivery Note"),
@@ -937,18 +1022,12 @@ def save_doc(header, items, pdf_bytes=None):
         "reference": str(header.get("reference", "")).strip(),
         "destination": str(header.get("destination", "")).strip(),
         "weight_kg": float(header.get("weight_kg") or 0),
+        "subtotal_sar": round(sub_sar, 2),
+        "vat_pct": vat_pct,
+        "vat_amount_sar": round(vat_sar, 2),
+        "total_amount_sar": round(tot_sar, 2),
         "uploaded_at": datetime.now().isoformat(timespec="seconds"),
-        "items": [
-            {
-                "item_no": int(it["item_no"]),
-                "ref": str(it.get("ref", "")),
-                "width": int(it["width"]),
-                "height": int(it["height"]),
-                "order_qty": int(it.get("order_qty", 0)),
-                "description": str(it.get("description", "")),
-            }
-            for it in items
-        ],
+        "items": items_clean,
     }
 
     ord_path = os.path.join(ORDERS_DIR, f"ORD_{order_no}.json")
@@ -999,7 +1078,7 @@ def _migrate_legacy_orders():
 
 
 def _sync_missing_pdf_items():
-    if ss.get("_synced_pdf_v2"):
+    if ss.get("_synced_pdf_v3"):
         return
     for f in sorted(os.listdir(ORDERS_DIR)):
         if not (f.startswith("ORD_") and f.endswith(".json")):
@@ -1022,6 +1101,12 @@ def _sync_missing_pdf_items():
                 if not float(src.get("weight_kg") or 0) and float(parsed_hdr.get("weight_kg") or 0) > 0:
                     src["weight_kg"] = float(parsed_hdr["weight_kg"])
                     changed = True
+                if not float(src.get("subtotal_sar") or 0) and float(parsed_hdr.get("subtotal_sar") or 0) > 0:
+                    src["subtotal_sar"] = float(parsed_hdr["subtotal_sar"])
+                    src["vat_pct"] = float(parsed_hdr.get("vat_pct", 15.0))
+                    src["vat_amount_sar"] = float(parsed_hdr.get("vat_amount_sar") or 0)
+                    src["total_amount_sar"] = float(parsed_hdr.get("total_amount_sar") or 0)
+                    changed = True
                 by_no = {int(it["item_no"]): it for it in src.get("items", [])}
                 items_changed = False
                 for pit in parsed:
@@ -1033,14 +1118,25 @@ def _sync_missing_pdf_items():
                             "width": int(pit["width"]),
                             "height": int(pit["height"]),
                             "order_qty": int(pit.get("order_qty", 0)),
+                            "price_sqm": float(pit.get("price_sqm") or 0),
+                            "line_amount": float(pit.get("line_amount") or 0),
                             "description": str(pit.get("description", "")),
                         }
                         items_changed = True
                         changed = True
-                    elif not by_no[ino].get("ref") and pit.get("ref"):
-                        by_no[ino]["ref"] = str(pit["ref"])
-                        items_changed = True
-                        changed = True
+                    else:
+                        if not by_no[ino].get("ref") and pit.get("ref"):
+                            by_no[ino]["ref"] = str(pit["ref"])
+                            items_changed = True
+                            changed = True
+                        if not float(by_no[ino].get("price_sqm") or 0) and float(pit.get("price_sqm") or 0) > 0:
+                            by_no[ino]["price_sqm"] = float(pit["price_sqm"])
+                            items_changed = True
+                            changed = True
+                        if not float(by_no[ino].get("line_amount") or 0) and float(pit.get("line_amount") or 0) > 0:
+                            by_no[ino]["line_amount"] = float(pit["line_amount"])
+                            items_changed = True
+                            changed = True
                 if items_changed:
                     src["items"] = [by_no[k] for k in sorted(by_no)]
             if changed:
@@ -1049,7 +1145,9 @@ def _sync_missing_pdf_items():
                     json.dump(merged, fh, ensure_ascii=False, indent=1)
         except Exception:
             pass
-    ss["_synced_pdf_v2"] = True
+    ss["_synced_pdf_v3"] = True
+
+
 def load_index():
     _migrate_legacy_orders()
     _sync_missing_pdf_items()
@@ -1118,8 +1216,6 @@ def find_docs(number):
         ):
             hits.append(r)
     return hits
-
-
 # ---------------------------------------------------------------- delivery advices
 def adv_path(no):
     return os.path.join(ADVICES_DIR, f"DA_{no}.json")
@@ -1292,6 +1388,85 @@ def order_sqm_kg(order_no, its, dm):
     return tot_sqm, avail_sqm, avail_kg
 
 
+def _extract_source_price_maps(sources: list):
+    """Build {item_no: amount_per_pc_ex_vat}, {item_no: price_sqm}, vat_pct from all order sources."""
+    apc_map, rate_map = {}, {}
+    vat_pct = 15.0
+    ordered_srcs = sorted(sources or [], key=lambda s: 1 if s.get("doc_type") == "Order Confirmation" else 0)
+    for src in ordered_srcs:
+        if src.get("vat_pct") is not None and float(src.get("subtotal_sar") or 0) > 0:
+            vat_pct = float(src.get("vat_pct", 15.0))
+        for it in src.get("items", []):
+            ino = int(it["item_no"])
+            psqm = float(it.get("price_sqm") or 0)
+            lamt = float(it.get("line_amount") or 0)
+            apc = float(it.get("amount_per_pc") or 0)
+            q = int(it.get("order_qty") or 0)
+            if apc <= 0:
+                if lamt > 0 and q > 0:
+                    apc = lamt / q
+                elif psqm > 0:
+                    apc = (int(it["width"]) * int(it["height"]) / 1_000_000) * psqm
+            if psqm > 0:
+                rate_map[ino] = psqm
+            if apc > 0:
+                apc_map[ino] = round(apc, 4)
+    return apc_map, rate_map, vat_pct
+
+
+def _price_per_piece_map(order_no, items, header_vat=None):
+    """Returns ({item_no: amount_per_pc}, {item_no: price_sqm}, vat_pct)."""
+    apc_map = {}
+    rate_map = {}
+    vat_pct = float(header_vat if header_vat is not None else 15.0)
+    if order_no:
+        full = get_full_merged_doc(order_no)
+        if full:
+            apc_s, rate_s, vat_s = _extract_source_price_maps(full.get("sources", []))
+            apc_map.update(apc_s)
+            rate_map.update(rate_s)
+            vat_pct = vat_s
+    for it in items or []:
+        ino = int(it["item_no"])
+        psqm = float(it.get("price_sqm") or 0)
+        lamt = float(it.get("line_amount") or 0)
+        apc = float(it.get("amount_per_pc") or 0)
+        q = int(it.get("order_qty") or 0)
+        if psqm > 0 and ino not in rate_map:
+            rate_map[ino] = psqm
+        if apc <= 0:
+            if lamt > 0 and q > 0:
+                apc = lamt / q
+            elif psqm > 0:
+                apc = (int(it["width"]) * int(it["height"]) / 1_000_000) * psqm
+        if apc > 0 and ino not in apc_map:
+            apc_map[ino] = round(apc, 4)
+    return apc_map, rate_map, vat_pct
+
+
+def order_financials(order_no, its, dm):
+    """Returns (subtotal_ex_vat, vat_pct, vat_sar, total_inc_vat, delivered_inc_vat, available_inc_vat)."""
+    apc_map, _rate_map, vat_pct = _price_per_piece_map(order_no, its)
+    sub_ex = 0.0
+    deliv_ex = 0.0
+    avail_ex = 0.0
+    for i in its:
+        ino = int(i["item_no"])
+        apc = float(apc_map.get(ino, 0.0) or 0)
+        q_ord = int(i.get("order_qty", 0))
+        q_del = int(dm.get((order_no, ino), {}).get("qty", 0))
+        q_avail = max(0, q_ord - q_del)
+        sub_ex += q_ord * apc
+        deliv_ex += q_del * apc
+        avail_ex += q_avail * apc
+    vat_mult = vat_pct / 100.0
+    vat_sar = round(sub_ex * vat_mult, 2)
+    tot_inc = round(sub_ex + vat_sar, 2)
+    deliv_inc = round(deliv_ex * (1.0 + vat_mult), 2)
+    avail_inc = round(avail_ex * (1.0 + vat_mult), 2)
+    return round(sub_ex, 2), vat_pct, vat_sar, tot_inc, deliv_inc, avail_inc
+
+
 def _kg_per_piece_map(order_no, items, source_id=None, header_kg=0.0):
     """Returns {item_no: weight_per_piece_kg} distributed proportionally by glass area."""
     out = {int(i["item_no"]): 0.0 for i in items}
@@ -1339,6 +1514,7 @@ def _source_header_items(order_no: str, src: dict):
         "reference": src.get("reference", ""),
         "destination": src.get("destination", ""),
         "weight_kg": _source_weight_kg(src),
+        "vat_pct": float(src.get("vat_pct") if src.get("vat_pct") is not None else 15.0),
     }
     src_tag = {
         "source_id": src.get("source_id", ""),
@@ -1353,6 +1529,8 @@ def _source_header_items(order_no: str, src: dict):
             "width": int(it["width"]),
             "height": int(it["height"]),
             "order_qty": int(it.get("order_qty", 0)),
+            "price_sqm": float(it.get("price_sqm") or 0),
+            "line_amount": float(it.get("line_amount") or 0),
             "description": str(it.get("description", "")),
             "sources": [{**src_tag, "qty": int(it.get("order_qty", 0))}],
         }
@@ -1476,7 +1654,18 @@ def flow_reset():
         del ss[k]
 
 
-def qty_grid(key, items, rem, preset=None, kg_map=None, preset_kg=None, preset_amt=None):
+def qty_grid(
+    key,
+    items,
+    rem,
+    preset=None,
+    kg_map=None,
+    preset_kg=None,
+    amt_map=None,
+    rate_map=None,
+    preset_amt=None,
+    vat_pct=15.0,
+):
     gk, vk = f"{key}_df", f"{key}_v"
     by = {i["item_no"]: i for i in items}
     if gk not in ss:
@@ -1488,12 +1677,16 @@ def qty_grid(key, items, rem, preset=None, kg_map=None, preset_kg=None, preset_a
                 if len(srcs) > 1
                 else (srcs[0]["dn_no"] or srcs[0]["partial_no"] if srcs else "")
             )
-            ino = i["item_no"]
+            ino = int(i["item_no"])
             if preset_kg and ino in preset_kg:
                 kpc = float(preset_kg[ino] or 0)
             else:
                 kpc = float((kg_map or {}).get(ino, 0.0) or 0)
-            apc = float((preset_amt or {}).get(ino, 0.0) or 0)
+            psqm = float((rate_map or {}).get(ino, 0.0) or 0)
+            if preset_amt and ino in preset_amt:
+                apc = float(preset_amt[ino] or 0)
+            else:
+                apc = float((amt_map or {}).get(ino, 0.0) or 0)
             rows.append(
                 {
                     "Item": ino,
@@ -1503,6 +1696,7 @@ def qty_grid(key, items, rem, preset=None, kg_map=None, preset_kg=None, preset_a
                     "Ordered": i["order_qty"],
                     "Available": max(0, rem[ino]),
                     "KG / pc": round(kpc, 2),
+                    "SAR / m²": round(psqm, 2),
                     "Amount / pc": round(apc, 2),
                     "Qty this DN": (preset or {}).get(ino, 0),
                 }
@@ -1516,6 +1710,7 @@ def qty_grid(key, items, rem, preset=None, kg_map=None, preset_kg=None, preset_a
             for c, v in ch.items():
                 df.loc[int(r), c] = v
         df["KG / pc"] = pd.to_numeric(df["KG / pc"], errors="coerce").fillna(0.0).astype(float)
+        df["SAR / m²"] = pd.to_numeric(df["SAR / m²"], errors="coerce").fillna(0.0).astype(float)
         df["Amount / pc"] = pd.to_numeric(df["Amount / pc"], errors="coerce").fillna(0.0).astype(float)
         df["Qty this DN"] = pd.to_numeric(df["Qty this DN"], errors="coerce").fillna(0).astype(int)
         return df
@@ -1533,16 +1728,17 @@ def qty_grid(key, items, rem, preset=None, kg_map=None, preset_kg=None, preset_a
         key=f"{key}_rng",
     )
     rate_sqm = q2.number_input(
-        "Glass Rate / m² (Amount)",
+        "Override SAR / m²",
         min_value=0.0,
         step=5.0,
         format="%.2f",
         key=f"{key}_rsqm",
-        help="Enter price per m² and click Apply Rate / m² to calculate Amount / pc for every glass.",
+        help="Optional: enter a custom SAR / m² to recalculate Amount / pc when a PDF did not include prices.",
     )
     q3.markdown("<div style='height:27px'></div>", unsafe_allow_html=True)
-    if q3.button("💲 Apply Rate / m²", key=f"{key}_apply_rate", use_container_width=True):
+    if q3.button("💲 Apply SAR / m²", key=f"{key}_apply_rate", use_container_width=True):
         df = current()
+        df["SAR / m²"] = round(float(rate_sqm), 2)
         df["Amount / pc"] = [
             round((by[int(r["Item"])]["width"] * by[int(r["Item"])]["height"] / 1_000_000) * float(rate_sqm), 2)
             for _, r in df.iterrows()
@@ -1576,9 +1772,10 @@ def qty_grid(key, items, rem, preset=None, kg_map=None, preset_kg=None, preset_a
         use_container_width=True,
         key=f"{key}_grid{ss[vk]}",
         height=int(min(640, 36 * (n + 1) + 4)),
-        disabled=["Item", "Size (W x H)", "Ref", "Sources", "Ordered", "Available"],
+        disabled=["Item", "Size (W x H)", "Ref", "Sources", "Ordered", "Available", "SAR / m²"],
         column_config={
             "KG / pc": st.column_config.NumberColumn(min_value=0.0, step=0.1, format="%.2f"),
+            "SAR / m²": st.column_config.NumberColumn(format="%.2f"),
             "Amount / pc": st.column_config.NumberColumn(min_value=0.0, step=1.0, format="%.2f"),
             "Qty this DN": st.column_config.NumberColumn(min_value=0, step=1, required=True),
         },
@@ -1592,13 +1789,21 @@ def qty_grid(key, items, rem, preset=None, kg_map=None, preset_kg=None, preset_a
         for _, r in chosen.iterrows()
     )
     tot_kg = float((chosen["Qty this DN"] * chosen["KG / pc"]).sum()) if not chosen.empty else 0.0
-    tot_amt = float((chosen["Qty this DN"] * chosen["Amount / pc"]).sum()) if not chosen.empty else 0.0
-    m1, m2, m3, m4, m5 = st.columns(5)
+    sub_amt = float((chosen["Qty this DN"] * chosen["Amount / pc"]).sum()) if not chosen.empty else 0.0
+    vat_amt = round(sub_amt * (float(vat_pct) / 100.0), 2)
+    inc_amt = round(sub_amt + vat_amt, 2)
+
+    m1, m2, m3, m4 = st.columns(4)
     m1.metric("Items selected", len(chosen))
     m2.metric("Total pieces", int(chosen["Qty this DN"].sum()))
     m3.metric("Total area (m²)", f"{tot_a:.2f}")
     m4.metric("Total weight (kg)", f"{tot_kg:,.2f}")
-    m5.metric("Total amount", f"{tot_amt:,.2f}")
+
+    v1, v2, v3 = st.columns(3)
+    v1.metric("Subtotal (Ex-VAT SAR)", f"{sub_amt:,.2f}")
+    v2.metric(f"Saudi VAT ({float(vat_pct):.0f}% SAR)", f"{vat_amt:,.2f}")
+    v3.metric("Total incl. VAT (SAR)", f"{inc_amt:,.2f}")
+
     over = chosen[chosen["Qty this DN"] > chosen["Available"]]
     if not over.empty:
         msg = "  \n".join(
@@ -1655,7 +1860,7 @@ def details_form(key, h, rec=None, default_kg=None, default_amt=None):
         r.get("driver", "OUTSOURCE" if mode == "OUTSOURCE" else ""),
         key=f"{key}_driver_{mode}",
     )
-    w1, w2, w3, w4 = st.columns([1.2, 1.2, 0.8, 1.2])
+    w1, w2, w3, w4 = st.columns([1.2, 1.2, 0.8, 1.3])
     auto_nw = f"{float(default_kg):.2f}" if (default_kg and float(default_kg) > 0) else ""
     net_weight = w1.text_input(
         "Net weight (KGS)",
@@ -1679,7 +1884,7 @@ def details_form(key, h, rec=None, default_kg=None, default_amt=None):
     )
     auto_amt = f"{float(default_amt):.2f}" if (default_amt and float(default_amt) > 0) else ""
     total_amount = w4.text_input(
-        "Total amount",
+        "Total amount (inc. VAT)",
         r.get("total_amount", auto_amt) if rec is not None else auto_amt,
         key=f"{key}_amt",
         placeholder="Optional",
@@ -1812,9 +2017,14 @@ def _apply_server_theme():
             50% { opacity: 1; }
             100% { transform: translateX(220%); opacity: 0.2; }
           }
-          @keyframes srvEq {
-            0%, 100% { height: 4px; opacity: 0.55; }
-            50% { height: 13px; opacity: 1; }
+          @keyframes srvRouteRun {
+            0%   { transform: translateX(10px); opacity: 0; }
+            15%  { opacity: 1; }
+            85%  { opacity: 1; }
+            100% { transform: translateX(63px); opacity: 0; }
+          }
+          @keyframes srvTrackDash {
+            to { stroke-dashoffset: -16; }
           }
           @keyframes srvFlow {
             0% { background-position: 0% 50%; }
@@ -1853,9 +2063,8 @@ def _apply_server_theme():
             background: linear-gradient(180deg, #0A101F 0%, #050811 100%) !important;
             border-right: 1px solid rgba(148, 163, 184, 0.15) !important;
           }
-          [data-testid="stSidebar"] [data-baseweb="radio"] > div:first-child,
-          [data-testid="stSidebar"] div[role="radiogroup"] > label > div:has(input),
-          [data-testid="stSidebar"] div[role="radiogroup"] > label > div:first-child {
+          [data-testid="stSidebar"] div[role="radiogroup"] label > div:first-of-type:not(:has(p)),
+          [data-testid="stSidebar"] [data-baseweb="radio"] > div:first-of-type:not(:has(p)) {
             display: none !important;
           }
           [data-testid="stSidebar"] div[role="radiogroup"] {
@@ -2144,22 +2353,21 @@ def _apply_server_theme():
             display: inline-block;
             animation: srvPulse 2.0s ease-in-out infinite;
           }
-          .srv-eq {
+          .srv-route {
             display: inline-flex;
-            align-items: flex-end;
-            gap: 2.5px;
-            height: 13px;
-            margin-left: 4px;
+            align-items: center;
+            padding: 3px 9px;
+            margin-left: 6px;
+            border-radius: 999px;
+            background: rgba(6, 9, 19, 0.72);
+            border: 1px solid rgba(56, 189, 248, 0.25);
           }
-          .srv-eq i {
-            display: block;
-            width: 2.5px;
-            border-radius: 2px;
-            background: #38BDF8;
-            animation: srvEq 1.1s ease-in-out infinite;
+          .srv-route-dash {
+            animation: srvTrackDash 1.4s linear infinite;
           }
-          .srv-eq i:nth-child(2) { animation-delay: 0.22s; background: #FBBF24; }
-          .srv-eq i:nth-child(3) { animation-delay: 0.44s; background: #22C55E; }
+          .srv-truck-run {
+            animation: srvRouteRun 3.8s ease-in-out infinite;
+          }
           .srv-title {
             font-size: 24px;
             font-weight: 700;
@@ -2287,11 +2495,26 @@ _ord_cnt = sum(1 for f in os.listdir(ORDERS_DIR) if f.startswith("ORD_") and f.e
 _da_cnt = sum(1 for f in os.listdir(ADVICES_DIR) if f.startswith("DA_") and f.endswith(".json"))
 _page_title = re.sub(r"^\d+\.\s*", "", page)
 
+_route_svg = (
+    '<span class="srv-route" title="IKK Glass Active Dispatch Pipeline">'
+    '<svg width="96" height="16" viewBox="0 0 96 16" fill="none" aria-hidden="true">'
+    '<circle cx="7" cy="9" r="3" fill="#F59E0B"/>'
+    '<line x1="12" y1="9" x2="84" y2="9" stroke="#38BDF8" stroke-width="1.5" '
+    'stroke-dasharray="4 4" stroke-opacity="0.55" class="srv-route-dash"/>'
+    '<circle cx="89" cy="9" r="3" fill="#22C55E"/>'
+    '<g class="srv-truck-run">'
+    '<rect x="0" y="3" width="13" height="8" rx="1.5" fill="#FBBF24"/>'
+    '<path d="M13 5H17L19 7.5V11H13V5Z" fill="#38BDF8"/>'
+    '<circle cx="4" cy="12" r="1.6" fill="#0F172A" stroke="#F8FAFC" stroke-width="0.9"/>'
+    '<circle cx="16" cy="12" r="1.6" fill="#0F172A" stroke="#F8FAFC" stroke-width="0.9"/>'
+    '</g></svg></span>'
+)
+
 st.markdown(
     f"""
     <div class="srv-topbar">
       <div>
-        <div class="srv-kicker"><span class="srv-dot"></span> IKK GLASS • DISPATCH &amp; ORDER LEDGER <span class="srv-eq"><i></i><i></i><i></i></span></div>
+        <div class="srv-kicker"><span class="srv-dot"></span> IKK GLASS • DISPATCH &amp; LOGISTICS SERVER {_route_svg}</div>
         <div class="srv-title">{_esc_html(_page_title)}</div>
       </div>
       <div class="srv-stats">
@@ -2456,9 +2679,14 @@ def page_make(db):
                     st.error("No item lines found in this PDF.")
                 elif hdr is not None:
                     kg_info = f"  |  {hdr['weight_kg']:.2f} KG" if hdr.get("weight_kg") else ""
+                    amt_info = (
+                        f"  |  SAR {hdr['total_amount_sar']:,.2f} (inc. VAT)"
+                        if hdr.get("total_amount_sar")
+                        else ""
+                    )
                     st.success(
                         f"{hdr['doc_type']}  |  Order {hdr['order_no']}  |  "
-                        f"{hdr['customer']}  |  {len(its)} items{kg_info}"
+                        f"{hdr['customer']}  |  {len(its)} items{kg_info}{amt_info}"
                     )
             if st.button("Next ➜", type="primary", disabled=not (hdr and its)):
                 ss.flow_h, ss.flow_items, ss.flow_doc = hdr, its, None
@@ -2474,7 +2702,7 @@ def page_make(db):
             f"{h['customer']}  |  {h['project']}"
             + (f"  |  DNs: {h['dn_no']}" if h.get("dn_no") else "")
         )
-        st.markdown("**Type quantity, KG / pc, or Amount / pc for each glass item (or enter Glass Rate / m² above).**")
+        st.markdown("**Select quantities to deliver (SAR / m² & Amount / pc auto-load from Order Confirmation PDFs).**")
         order_key = h["order_no"] if doc_id else None
         rem = remaining_for(order_key, items, source_id=ss.get("flow_source_id"))
         kg_map = _kg_per_piece_map(
@@ -2483,7 +2711,21 @@ def page_make(db):
             source_id=ss.get("flow_source_id"),
             header_kg=h.get("weight_kg", 0),
         )
-        chosen = qty_grid("flow_g", items, rem, kg_map=kg_map)
+        amt_map, rate_map, vat_pct = _price_per_piece_map(
+            order_key,
+            items,
+            header_vat=h.get("vat_pct", 15.0),
+        )
+        ss.flow_vat_pct = vat_pct
+        chosen = qty_grid(
+            "flow_g",
+            items,
+            rem,
+            kg_map=kg_map,
+            amt_map=amt_map,
+            rate_map=rate_map,
+            vat_pct=vat_pct,
+        )
         c1, c2 = st.columns(2)
         if c1.button("⬅ Back"):
             flow_reset()
@@ -2507,12 +2749,16 @@ def page_make(db):
     st.subheader("Delivery details")
     lines = snapshot(items, ss.flow_pairs)
     calc_kg = round(sum(float(l.get("line_kg") or 0) for l in lines), 2)
-    calc_amt = round(sum(float(l.get("line_amount") or 0) for l in lines), 2)
-    d = details_form("flow_d", h, default_kg=calc_kg, default_amt=calc_amt)
-    st_m1, st_m2, st_m3 = st.columns(3)
+    calc_sub = round(sum(float(l.get("line_amount") or 0) for l in lines), 2)
+    vat_pct = float(ss.get("flow_vat_pct", 15.0))
+    calc_vat = round(calc_sub * (vat_pct / 100.0), 2)
+    calc_inc = round(calc_sub + calc_vat, 2)
+    d = details_form("flow_d", h, default_kg=calc_kg, default_amt=calc_inc)
+    st_m1, st_m2, st_m3, st_m4 = st.columns(4)
     st_m1.metric("Total pieces", sum(l["qty"] for l in lines))
-    st_m2.metric("Calculated weight (KG)", f"{calc_kg:,.2f}")
-    st_m3.metric(f"Total amount ({d['currency']})", f"{calc_amt:,.2f}")
+    st_m2.metric("Weight (KG)", f"{calc_kg:,.2f}")
+    st_m3.metric("Subtotal (Ex-VAT)", f"{calc_sub:,.2f}")
+    st_m4.metric(f"Total inc. {vat_pct:.0f}% VAT ({d['currency']})", f"{calc_inc:,.2f}")
     saved_no = ss.get("flow_saved")
     by_txt = ss.get("auth_user", {}).get("name", "")
     b1, b2 = st.columns(2)
@@ -2629,7 +2875,7 @@ def upload_ui():
                 hdr["customer"] = c5.text_input("Customer", hdr["customer"], key=key + "c")
                 hdr["project"] = c6.text_input("Project", hdr["project"], key=key + "pr")
                 hdr["destination"] = c7.text_input("Destination", hdr["destination"], key=key + "de")
-                r1, r2 = st.columns([3, 1])
+                r1, r2, r3 = st.columns([2.2, 1, 0.8])
                 hdr["reference"] = r1.text_input("Reference", hdr["reference"], key=key + "r")
                 hdr["weight_kg"] = r2.number_input(
                     "Total Weight (KG)",
@@ -2639,9 +2885,31 @@ def upload_ui():
                     format="%.2f",
                     key=key + "w",
                 )
-                st.caption("Items (you can edit any cell, add or delete rows):")
-                df_it = pd.DataFrame(its, columns=["item_no", "ref", "width", "height", "order_qty", "description"])
-                ed = st.data_editor(df_it, num_rows="dynamic", hide_index=True, use_container_width=True, key=key + "t")
+                hdr["vat_pct"] = r3.number_input(
+                    "Saudi VAT %",
+                    min_value=0.0,
+                    max_value=50.0,
+                    value=float(hdr.get("vat_pct") if hdr.get("vat_pct") is not None else 15.0),
+                    step=1.0,
+                    format="%.1f",
+                    key=key + "vat",
+                )
+                st.caption("Items (SAR prices are auto-read from Order Confirmation PDFs; edit any cell if needed):")
+                df_it = pd.DataFrame(
+                    its,
+                    columns=["item_no", "ref", "width", "height", "order_qty", "price_sqm", "line_amount", "description"],
+                )
+                ed = st.data_editor(
+                    df_it,
+                    num_rows="dynamic",
+                    hide_index=True,
+                    use_container_width=True,
+                    key=key + "t",
+                    column_config={
+                        "price_sqm": st.column_config.NumberColumn("SAR / m²", min_value=0.0, format="%.2f"),
+                        "line_amount": st.column_config.NumberColumn("Amount (Ex-VAT)", min_value=0.0, format="%.2f"),
+                    },
+                )
                 inside_save = st.button("💾 Save & Merge into Order", key=key + "s", type="primary")
 
         with col_btn:
@@ -2657,18 +2925,27 @@ def upload_ui():
             ed_clean[col] = pd.to_numeric(ed_clean[col], errors="coerce")
         ed_clean = ed_clean.dropna(subset=["item_no", "width", "height"])
         ed_clean["order_qty"] = pd.to_numeric(ed_clean["order_qty"], errors="coerce").fillna(1)
+        ed_clean["price_sqm"] = pd.to_numeric(ed_clean.get("price_sqm", 0), errors="coerce").fillna(0.0)
+        ed_clean["line_amount"] = pd.to_numeric(ed_clean.get("line_amount", 0), errors="coerce").fillna(0.0)
 
-        final = [
-            dict(
-                item_no=int(r.item_no),
-                ref=str("" if pd.isna(r.ref) else r.ref),
-                width=int(r.width),
-                height=int(r.height),
-                order_qty=int(r.order_qty),
-                description=str("" if pd.isna(r.description) else r.description),
+        final = []
+        for r in ed_clean.itertuples():
+            psqm = float(r.price_sqm)
+            lamt = float(r.line_amount)
+            if lamt <= 0 and psqm > 0:
+                lamt = round((int(r.width) * int(r.height) / 1_000_000) * int(r.order_qty) * psqm, 2)
+            final.append(
+                dict(
+                    item_no=int(r.item_no),
+                    ref=str("" if pd.isna(r.ref) else r.ref),
+                    width=int(r.width),
+                    height=int(r.height),
+                    order_qty=int(r.order_qty),
+                    price_sqm=round(psqm, 2),
+                    line_amount=round(lamt, 2),
+                    description=str("" if pd.isna(r.description) else r.description),
+                )
             )
-            for r in ed_clean.itertuples()
-        ]
 
         if side_save or inside_save:
             if not re.fullmatch(r"\d{8}", hdr["order_no"].strip()):
@@ -2759,6 +3036,7 @@ def page_database():
 
         filtered_docs.append(r)
         tot_sqm, avail_sqm, avail_kg = order_sqm_kg(r["order_no"], its, dm)
+        sub_sar, vat_pct, vat_sar, tot_inc_sar, deliv_sar, avail_sar = order_financials(r["order_no"], its, dm)
         pct = round((deliv / ordered * 100), 1) if ordered > 0 else 0.0
         status_txt = "✅ Completed" if (ordered > 0 and avail == 0) else "🟡 Pending"
         summary.append(
@@ -2778,21 +3056,34 @@ def page_database():
                 "Total SQM": round(tot_sqm, 2),
                 "Available SQM": round(avail_sqm, 2),
                 "Available KG": round(avail_kg, 2),
+                "Subtotal (SAR)": round(sub_sar, 2),
+                "VAT 15% (SAR)": round(vat_sar, 2),
+                "Total (Inc. VAT)": round(tot_inc_sar, 2),
+                "Delivered (SAR)": round(deliv_sar, 2),
+                "Available (SAR)": round(avail_sar, 2),
                 "Sources": r.get("n_sources", 1),
             }
         )
         kg_pc_map = _kg_per_piece_map(r["order_no"], its)
+        amt_pc_map, rate_sqm_map, ord_vat = _price_per_piece_map(r["order_no"], its)
+        vat_mult = 1.0 + (ord_vat / 100.0)
         for i in its:
-            e = dm.get((r["order_no"], i["item_no"]), dict(qty=0, das={}))
+            ino = int(i["item_no"])
+            e = dm.get((r["order_no"], ino), dict(qty=0, das={}))
             srcs = i.get("sources") or []
             src_txt = ", ".join(f"{s['dn_no'] or s['partial_no']} ({s['qty']})" for s in srcs)
             avail_i = max(0, i["order_qty"] - e["qty"])
-            kpc = float(kg_pc_map.get(int(i["item_no"]), 0.0) or 0)
+            kpc = float(kg_pc_map.get(ino, 0.0) or 0)
+            apc = float(amt_pc_map.get(ino, 0.0) or 0)
+            psqm = float(rate_sqm_map.get(ino, 0.0) or 0)
+            tot_ex_i = i["order_qty"] * apc
+            tot_inc_i = tot_ex_i * vat_mult
+            avail_sar_i = avail_i * apc * vat_mult
             item_rows.append(
                 {
                     "Order": r["order_no"],
                     "Customer": r["customer"],
-                    "Item": i["item_no"],
+                    "Item": ino,
                     "Ref": i["ref"],
                     "Size (W x H)": f"{i['width']} x {i['height']}",
                     "Merged From": src_txt,
@@ -2801,6 +3092,11 @@ def page_database():
                     "Available": avail_i,
                     "KG / pc": round(kpc, 2),
                     "Available KG": round(avail_i * kpc, 2),
+                    "SAR / m²": round(psqm, 2),
+                    "Amount / pc": round(apc, 2),
+                    "Total (Ex-VAT)": round(tot_ex_i, 2),
+                    "Total (Inc. VAT)": round(tot_inc_i, 2),
+                    "Available SAR": round(avail_sar_i, 2),
                     "In Delivery Advice": ", ".join(f"{k} ({v})" for k, v in e["das"].items()),
                     "_doc": r["doc_id"],
                 }
@@ -2808,13 +3104,17 @@ def page_database():
 
     sdf = pd.DataFrame(summary)
     if summary:
-        k1, k2, k3, k4, k5, k6 = st.columns(6)
-        k1.metric("Orders", len(summary))
-        k2.metric("Ordered QTY", int(sdf["Ordered"].sum()))
-        k3.metric("Delivered QTY", int(sdf["Delivered"].sum()))
-        k4.metric("Available QTY", int(sdf["Available"].sum()))
-        k5.metric("Available SQM", f"{sdf['Available SQM'].sum():.2f}")
-        k6.metric("Available KG", f"{sdf['Available KG'].sum():,.1f}")
+        r1a, r1b, r1c, r1d = st.columns(4)
+        r1a.metric("Orders", len(summary))
+        r1b.metric("Ordered QTY", f"{int(sdf['Ordered'].sum()):,}")
+        r1c.metric("Delivered QTY", f"{int(sdf['Delivered'].sum()):,}")
+        r1d.metric("Available QTY", f"{int(sdf['Available'].sum()):,}")
+
+        r2a, r2b, r2c, r2d = st.columns(4)
+        r2a.metric("Available SQM", f"{sdf['Available SQM'].sum():,.2f}")
+        r2b.metric("Available KG", f"{sdf['Available KG'].sum():,.1f}")
+        r2c.metric("Total Orders (SAR inc. VAT)", f"{sdf['Total (Inc. VAT)'].sum():,.2f}")
+        r2d.metric("Available Glass (SAR inc. VAT)", f"{sdf['Available (SAR)'].sum():,.2f}")
     else:
         st.info("No matching orders found for this search / filter.")
 
@@ -2831,10 +3131,21 @@ def page_database():
                 column_config={
                     "Done %": st.column_config.ProgressColumn(
                         "Done %", min_value=0, max_value=100, format="%.0f%%"
-                    )
+                    ),
+                    "Subtotal (SAR)": st.column_config.NumberColumn(format="%.2f"),
+                    "VAT 15% (SAR)": st.column_config.NumberColumn(format="%.2f"),
+                    "Total (Inc. VAT)": st.column_config.NumberColumn(format="%.2f"),
+                    "Delivered (SAR)": st.column_config.NumberColumn(format="%.2f"),
+                    "Available (SAR)": st.column_config.NumberColumn(format="%.2f"),
                 },
             )
-            st.caption(f"Showing {len(summary)} order(s) | Total SQM: {sdf['Total SQM'].sum():.2f}")
+            st.caption(
+                f"Showing {len(summary)} order(s) | Total SQM: {sdf['Total SQM'].sum():,.2f} | "
+                f"Subtotal (Ex-VAT): SAR {sdf['Subtotal (SAR)'].sum():,.2f} | "
+                f"VAT 15%: SAR {sdf['VAT 15% (SAR)'].sum():,.2f} | "
+                f"Total (Inc. VAT): SAR {sdf['Total (Inc. VAT)'].sum():,.2f} | "
+                f"Available (Inc. VAT): SAR {sdf['Available (SAR)'].sum():,.2f}"
+            )
         else:
             st.info("No orders to display.")
 
@@ -2856,7 +3167,18 @@ def page_database():
                 idf = idf[idf["_doc"] == pick]
             if only:
                 idf = idf[idf["Available"] > 0]
-            st.dataframe(idf.drop(columns="_doc"), hide_index=True, use_container_width=True)
+            st.dataframe(
+                idf.drop(columns="_doc"),
+                hide_index=True,
+                use_container_width=True,
+                column_config={
+                    "SAR / m²": st.column_config.NumberColumn(format="%.2f"),
+                    "Amount / pc": st.column_config.NumberColumn(format="%.2f"),
+                    "Total (Ex-VAT)": st.column_config.NumberColumn(format="%.2f"),
+                    "Total (Inc. VAT)": st.column_config.NumberColumn(format="%.2f"),
+                    "Available SAR": st.column_config.NumberColumn(format="%.2f"),
+                },
+            )
         else:
             st.info("No items to display.")
 
@@ -3025,6 +3347,7 @@ def page_advices():
         if doc
         else {}
     )
+    amt_map, rate_map, _vat_pct = _price_per_piece_map(h["order_no"], items) if doc else ({}, {}, 15.0)
     preset_kg = {
         int(l["item_no"]): float(l["kg_per_pc"])
         for l in rec["lines"]
@@ -3042,7 +3365,10 @@ def page_advices():
         preset={l["item_no"]: int(l["qty"]) for l in rec["lines"]},
         kg_map=kg_map,
         preset_kg=preset_kg,
+        amt_map=amt_map,
+        rate_map=rate_map,
         preset_amt=preset_amt,
+        vat_pct=_vat_pct,
     )
     lines = snapshot(
         items,
@@ -3400,3 +3726,4 @@ elif page == "7. Recently Deleted" and is_admin:
     page_trash()
 else:
     st.error("Admin access required.")
+
