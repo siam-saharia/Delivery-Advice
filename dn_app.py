@@ -4437,7 +4437,13 @@ def page_signed_dns():
         with st.expander(
             "➕ Upload & Split Signed Delivery Note / Advice PDFs (Admin Only)",
             expanded=(existing_cnt == 0),
-        ):
+):
+            use_ocr = st.checkbox(
+                "🔍 Auto-OCR image scans (turn OFF to avoid Streamlit CPU throttling and use Quick Page-Range Assign)",
+                value=False,
+                key="sdn_use_ocr",
+            )
+            eff_ocr = ocr_engine if (ocr_engine and use_ocr) else None
             ups = st.file_uploader(
                 "Upload merged signed Delivery Note / Advice PDF(s)",
                 type=["pdf"],
@@ -4445,7 +4451,7 @@ def page_signed_dns():
                 key="sdn_uploader",
             )
             if ups:
-                sig = tuple((u.name, len(u.getvalue()), str(ocr_engine)) for u in ups)
+                sig = tuple((u.name, len(u.getvalue()), str(eff_ocr)) for u in ups)
                 if ss.get("sdn_scan_sig") != sig:
                     all_rows = []
                     blobs = {}
@@ -4462,7 +4468,7 @@ def page_signed_dns():
                             )
 
                         all_rows.extend(
-                            _scan_merged_signed_pdf(blob, u.name, progress_cb=_cb, ocr_engine=ocr_engine)
+                            _scan_merged_signed_pdf(blob, u.name, progress_cb=_cb, ocr_engine=eff_ocr)
                         )
                     bar.empty()
                     ss.sdn_scan_sig = sig
