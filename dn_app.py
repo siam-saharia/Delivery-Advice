@@ -6,7 +6,6 @@ import json
 import os
 import re
 import shutil
-smjdgska
 import secrets
 import zipfile
 from datetime import date, datetime, timedelta
@@ -124,24 +123,27 @@ def _verify_hash(password: str, stored: dict) -> bool:
         return False
 
 
-def _default_user_slots():
+_LEGACY_REMOVED_USERS = {"ABI", "EBAD"}
+
+
+def _strip_legacy_users(users: dict) -> dict:
     return {
-        "ABI": {"name": "ABI", "salt": "", "hash": "", "updated_at": ""},
-        "EBAD": {"name": "EBAD", "salt": "", "hash": "", "updated_at": ""},
+        k: v
+        for k, v in (users or {}).items()
+        if str(k).strip().upper() not in _LEGACY_REMOVED_USERS
     }
 
 
 def _read_auth_store():
     if not os.path.exists(AUTH_FILE):
-        return {"users": _default_user_slots()}
+        return {"users": {}}
     try:
         with open(AUTH_FILE, "r", encoding="utf-8") as fh:
             raw = json.load(fh)
-        users = dict(raw.get("users") or _default_user_slots())
-        raw["users"] = users
+        raw["users"] = _strip_legacy_users(raw.get("users") or {})
         return raw
     except Exception:
-        return {"users": _default_user_slots()}
+        return {"users": {}}
 
 
 def _write_auth_store(store: dict):
@@ -149,21 +151,30 @@ def _write_auth_store(store: dict):
         "admin": store.get("admin"),
         "admin_name": store.get("admin_name", ""),
         "admin_updated_at": store.get("admin_updated_at", ""),
-        "users": store.get("users") or {},
+        "users": _strip_legacy_users(store.get("users") or {}),
         "updated_at": datetime.now().isoformat(timespec="seconds"),
     }
     with open(AUTH_FILE, "w", encoding="utf-8") as fh:
         json.dump(clean, fh, ensure_ascii=False, indent=2)
 
 
+def _env_unlock_code() -> str:
+    for key in ("UNLOCK_CODE", "ADMIN_PASSWORD"):
+        val = (os.environ.get(key) or "").strip()
+        if val:
+            return val
+    for key in ("UNLOCK_CODE", "ADMIN_PASSWORD"):
+        try:
+            val = str(st.secrets.get(key, "")).strip()
+            if val:
+                return val
+        except Exception:
+            pass
+    return ""
+
+
 def _env_admin_password() -> str:
-    pw = (os.environ.get("ADMIN_PASSWORD") or "").strip()
-    if pw:
-        return pw
-    try:
-        return str(st.secrets.get("ADMIN_PASSWORD", "")).strip()
-    except Exception:
-        return ""
+    return _env_unlock_code()
 
 
 def _env_admin_name() -> str:
@@ -176,8 +187,15 @@ def _env_admin_name() -> str:
         return ""
 
 
+def _const_time_eq(a: str, b: str) -> bool:
+    return hmac.compare_digest(
+        hashlib.sha256(a.encode("utf-8")).digest(),
+        hashlib.sha256(b.encode("utf-8")).digest(),
+    )
+
+
 def auth_needs_setup() -> bool:
-    if _env_admin_password():
+    if _env_unlock_code():
         return False
     store = _read_auth_store()
     admin_entry = store.get("admin") or {}
@@ -186,43 +204,34 @@ def auth_needs_setup() -> bool:
 
 def setup_initial_admin(admin_name: str, admin_password: str):
     clean_name = (admin_name or "").strip() or "SIAM"
-    if len(admin_password) < 4:
-        raise ValueError("Admin password must be at least 4 characters.")
-    if clean_name.upper() in ("ABI", "EBAD"):
-        raise ValueError("Admin name cannot be ABI or EBAD.")
+    clean_pw = (admin_password or "").strip()
+    if len(clean_pw) < 4:
+        raise ValueError("Unlock code must be at least 4 characters.")
     store = _read_auth_store()
     store["admin_name"] = clean_name
-    store["admin"] = _hash_password(admin_password)
+    store["admin"] = _hash_password(clean_pw)
     store["admin_updated_at"] = datetime.now().isoformat(timespec="seconds")
     _write_auth_store(store)
 
 
-def authenticate_user(name: str, password: str):
-    clean = (name or "").strip()
-    if not clean or not password:
+def authenticate_unlock_code(code: str):
+    clean = (code or "").strip()
+    if not clean:
         return None
     store = _read_auth_store()
-    key = clean.upper()
+    admin_display = _env_admin_name() or store.get("admin_name") or "SIAM"
 
-    user_entry = (store.get("users") or {}).get(key)
-    if user_entry is not None:
-        if not _verify_hash(password, user_entry):
-            return None
-        return {"name": user_entry.get("name", clean), "role": "user"}
+    env_code = _env_unlock_code()
+    if env_code and _const_time_eq(clean, env_code):
+        return {"name": admin_display, "role": "admin"}
 
-    cfg_admin = (_env_admin_name() or store.get("admin_name") or "").strip().upper()
-    if cfg_admin and key not in (cfg_admin, "ADMIN"):
-        return None
+    if _verify_hash(clean, store.get("admin") or {}):
+        return {"name": admin_display, "role": "admin"}
 
-    env_pw = _env_admin_password()
-    if env_pw:
-        ok = hmac.compare_digest(password.encode("utf-8"), env_pw.encode("utf-8"))
-    else:
-        ok = _verify_hash(password, store.get("admin") or {})
+    for key, user_entry in (store.get("users") or {}).items():
+        if _verify_hash(clean, user_entry):
+            return {"name": user_entry.get("name", key), "role": "user"}
 
-    if ok:
-        display = store.get("admin_name") if (store.get("admin_name") and key == "ADMIN") else clean
-        return {"name": display, "role": "admin"}
     return None
 
 
@@ -272,105 +281,169 @@ def _render_dispatch_logo_html() -> str:
     """
 
 
+def _handle_smjdgska_unlock():
+    raw = (ss.get("smjdgska_code") or "").strip()
+    ss["smjdgska_code"] = ""
+    if len(raw) < 4:
+        return
+    if auth_needs_setup():
+        try:
+            admin_name = _env_admin_name() or "SIAM"
+            setup_initial_admin(admin_name, raw)
+            ss["auth_user"] = {"name": admin_name, "role": "admin"}
+        except Exception:
+            pass
+        return
+    user = authenticate_unlock_code(raw)
+    if user:
+        ss["auth_user"] = user
+
+
 def render_login_gate():
-    bg_uri = _bg_data_uri()
-    bg_css = (
-        f"background-image: linear-gradient(180deg, rgba(2,6,23,0.48), rgba(2,6,23,0.72)), url('{bg_uri}');"
-        if bg_uri
-        else "background: radial-gradient(circle at 20% 20%, #1e293b 0%, #090d16 55%, #020617 100%);"
-    )
     st.markdown(
-        f"""
+        """
         <style>
-          [data-testid="stAppViewContainer"] {{
-            {bg_css}
-            background-size: cover;
-            background-position: center;
-            background-attachment: fixed;
-          }}
-          [data-testid="stHeader"] {{ background: transparent; }}
-          [data-testid="stSidebar"] {{ display: none; }}
-          .block-container {{
-            max-width: 440px !important;
-            padding-top: 7vh !important;
-          }}
-          @keyframes srvCardIn {{
-            from {{ opacity: 0; transform: translateY(18px) scale(0.975); }}
-            to {{ opacity: 1; transform: translateY(0) scale(1); }}
-          }}
-          div[data-testid="stForm"] {{
-            background: rgba(12, 16, 28, 0.58) !important;
-            backdrop-filter: blur(28px) saturate(165%) !important;
-            -webkit-backdrop-filter: blur(28px) saturate(165%) !important;
-            border: 1px solid rgba(255, 255, 255, 0.24) !important;
-            border-radius: 26px !important;
-            box-shadow: 0 28px 80px rgba(0,0,0,0.65), inset 0 1px 0 rgba(255,255,255,0.32) !important;
-            padding: 28px 28px 24px 28px !important;
-            animation: srvCardIn 0.5s cubic-bezier(0.16, 1, 0.3, 1) both;
-          }}
-          div[data-testid="stForm"] label {{
-            color: rgba(255,255,255,0.85) !important;
-            font-weight: 600 !important;
-            font-size: 13px !important;
-          }}
-          div[data-testid="stForm"] input {{
-            background: rgba(255,255,255,0.11) !important;
-            color: #FFFFFF !important;
-            border: 1px solid rgba(255,255,255,0.22) !important;
-            border-radius: 12px !important;
-          }}
-          div[data-testid="stForm"] button[kind="primaryFormSubmit"],
-          div[data-testid="stForm"] button[type="submit"] {{
-            background: linear-gradient(180deg, #FBBF24 0%, #F59E0B 100%) !important;
-            color: #0F172A !important;
-            font-weight: 700 !important;
-            border: none !important;
-            border-radius: 12px !important;
-            width: 100% !important;
+          html, body, [data-testid="stAppViewContainer"], [data-testid="stMain"] {
+            background: #161513 !important;
+          }
+          [data-testid="stHeader"],
+          [data-testid="stToolbar"],
+          [data-testid="stSidebar"],
+          #MainMenu,
+          footer {
+            display: none !important;
+          }
+          .block-container {
+            max-width: 572px !important;
+            padding: 10vh 16px 24px 16px !important;
+          }
+          [data-testid="stAppViewContainer"] .block-container [data-testid="stVerticalBlockBorderWrapper"] {
+            background: #3B181A !important;
+            border: 1px solid #5A2428 !important;
+            border-radius: 6px !important;
+            padding: 20px 24px !important;
+            box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45) !important;
+          }
+          [data-testid="stAppViewContainer"] .block-container [data-testid="stVerticalBlockBorderWrapper"] > div {
+            gap: 0px !important;
+          }
+          [data-testid="stAppViewContainer"] .block-container [data-testid="stVerticalBlockBorderWrapper"] [data-testid="stVerticalBlockBorderWrapper"] {
+            background: #341416 !important;
+            border: 1px solid #742F34 !important;
+            border-radius: 6px !important;
+            padding: 12px 16px !important;
+            box-shadow: none !important;
             margin-top: 8px !important;
-            transition: transform 0.16s ease, filter 0.16s ease;
-          }}
-          div[data-testid="stForm"] button[kind="primaryFormSubmit"]:hover,
-          div[data-testid="stForm"] button[type="submit"]:hover {{
-            transform: translateY(-1px);
-            filter: brightness(1.06);
-          }}
+          }
+          .da-err-text {
+            font-family: "Source Sans Pro", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+            font-size: 13.5px;
+            line-height: 1.6;
+            color: #F1A7AA;
+            margin: 0;
+          }
+          .da-err-text strong {
+            color: #F6B7BA;
+            font-weight: 600;
+          }
+          .da-err-tb-label {
+            font-family: "Source Sans Pro", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+            font-size: 13.5px;
+            line-height: 1.5;
+            color: #F1A7AA;
+            margin: 16px 0 0 0;
+          }
+          .da-tb-line {
+            font-family: "Source Code Pro", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 13px;
+            line-height: 1.55;
+            color: #EFA3A6;
+            white-space: pre-wrap;
+            word-break: break-word;
+            margin: 0;
+          }
+          .da-tb-prompt {
+            font-family: "Source Code Pro", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 13px;
+            line-height: 1.55;
+            color: #EFA3A6;
+            white-space: pre;
+            margin: 0;
+          }
+          [data-testid="stAppViewContainer"] [data-testid="stHorizontalBlock"] {
+            gap: 0px !important;
+            align-items: center !important;
+          }
+          [data-testid="stAppViewContainer"] [data-testid="column"] {
+            padding: 0px !important;
+          }
+          [data-testid="stAppViewContainer"] div[data-testid="stTextInput"] {
+            margin: 0 !important;
+          }
+          [data-testid="stAppViewContainer"] div[data-testid="stTextInput"] > div,
+          [data-testid="stAppViewContainer"] div[data-testid="stTextInput"] div[data-baseweb="input"],
+          [data-testid="stAppViewContainer"] div[data-testid="stTextInput"] div[data-baseweb="base-input"] {
+            background: transparent !important;
+            border: none !important;
+            box-shadow: none !important;
+            padding: 0 !important;
+            min-height: 0 !important;
+            height: 22px !important;
+          }
+          [data-testid="stAppViewContainer"] div[data-testid="stTextInput"] input {
+            background: transparent !important;
+            border: none !important;
+            outline: none !important;
+            box-shadow: none !important;
+            color: #EFA3A6 !important;
+            caret-color: rgba(239, 163, 166, 0.5) !important;
+            font-family: "Source Code Pro", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace !important;
+            font-size: 13px !important;
+            line-height: 1.55 !important;
+            padding: 0 2px !important;
+            height: 22px !important;
+          }
+          [data-testid="stAppViewContainer"] div[data-testid="stTextInput"] button,
+          [data-testid="InputInstructions"] {
+            display: none !important;
+          }
         </style>
         """,
         unsafe_allow_html=True,
     )
 
-    if auth_needs_setup():
-        with st.form("initial_admin_setup"):
-            st.markdown(_render_dispatch_logo_html(), unsafe_allow_html=True)
+    with st.container(border=True):
+        st.markdown(
+            """
+            <p class="da-err-text">
+              <strong>NameError:</strong> This app has encountered an error. The original error message is
+              redacted to prevent data leaks. Full error details have been recorded in the logs (if you&#39;re
+              on Streamlit Cloud, click on &#39;Manage app&#39; in the lower right of your app).
+            </p>
+            <p class="da-err-tb-label">Traceback:</p>
+            """,
+            unsafe_allow_html=True,
+        )
+        with st.container(border=True):
             st.markdown(
-                "<div style='color:#FFFFFF;font-size:16px;font-weight:700;margin-bottom:4px;'>"
-                "Create Admin Access</div>"
-                "<div style='color:rgba(255,255,255,0.74);font-size:12px;margin-bottom:14px;'>"
-                "Set your Admin name and password once. You can set or change user passwords "
-                "(ABI, EBAD, and others) inside 6. Users &amp; Passwords.</div>",
+                '<div class="da-tb-line">File "/mount/src/delivery-advice/dn_app.py", line 9, in &lt;module&gt;</div>',
                 unsafe_allow_html=True,
             )
-            a_name = st.text_input("Admin Name", value="SIAM")
-            a_pw = st.text_input("Admin Password", type="password", placeholder="Minimum 4 characters")
-            if st.form_submit_button("Save & Open Sign In", type="primary"):
-                try:
-                    setup_initial_admin(a_name, a_pw)
-                    st.rerun()
-                except Exception as exc:
-                    st.error(str(exc))
-    else:
-        with st.form("unified_login"):
-            st.markdown(_render_dispatch_logo_html(), unsafe_allow_html=True)
-            u_name = st.text_input("Name", placeholder="Enter your name")
-            u_pw = st.text_input("Password", type="password", placeholder="Enter your password")
-            if st.form_submit_button("Sign In", type="primary"):
-                user = authenticate_user(u_name, u_pw)
-                if not user:
-                    st.error("Invalid name or password.")
-                else:
-                    ss["auth_user"] = user
-                    st.rerun()
+            c_lbl, c_inp = st.columns([0.25, 0.75])
+            with c_lbl:
+                st.markdown(
+                    '<div class="da-tb-prompt">    smjdgska:</div>',
+                    unsafe_allow_html=True,
+                )
+            with c_inp:
+                st.text_input(
+                    "smjdgska",
+                    type="password",
+                    label_visibility="collapsed",
+                    key="smjdgska_code",
+                    on_change=_handle_smjdgska_unlock,
+                    autocomplete="off",
+                )
 
 
 # =====================================================================
@@ -1180,8 +1253,6 @@ def get_doc(row):
     with open(row["path"], "r", encoding="utf-8") as fh:
         d = json.load(fh)
     return d["header"], d["items"]
-
-
 def get_full_merged_doc(order_no: str):
     path = os.path.join(ORDERS_DIR, f"ORD_{order_no}.json")
     if not os.path.exists(path):
@@ -3652,7 +3723,9 @@ def page_users():
     store = _read_auth_store()
     users = store.get("users") or {}
 
-    st.markdown("**User Accounts (1, 2, 4 only — no Database, Backup, or Reboot)**")
+    st.markdown("**Extra User Accounts (1, 2, 4 only — no Database, Backup, or Reboot)**")
+    if not users:
+        st.info("No extra user accounts configured. Access is locked behind your unlock code.")
     for key, u in list(users.items()):
         has_pw = bool(u.get("hash") and u.get("salt"))
         c1, c2, c3, c4 = st.columns([2, 3, 2, 1])
@@ -3680,7 +3753,7 @@ def page_users():
                 _write_auth_store(store)
                 ss.flash = f"Password updated for {u['name']}."
                 st.rerun()
-        if len(users) > 1 and c4.button("🗑", key=f"pw_del_{key}", help=f"Remove {u['name']}"):
+        if c4.button("🗑", key=f"pw_del_{key}", help=f"Remove {u['name']}"):
             del users[key]
             store["users"] = users
             _write_auth_store(store)
@@ -3729,8 +3802,8 @@ def page_users():
                 if clean_adm:
                     store["admin_name"] = clean_adm
                 if adm_pw.strip():
-                    if _env_admin_password():
-                        st.warning("ADMIN_PASSWORD is set in Secrets/Environment and overrides file password.")
+                    if _env_unlock_code():
+                        st.warning("UNLOCK_CODE / ADMIN_PASSWORD is set in Secrets/Environment and overrides file password.")
                     elif len(adm_pw.strip()) < 4:
                         st.error("Admin password must be at least 4 characters.")
                         st.stop()
